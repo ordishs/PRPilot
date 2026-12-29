@@ -7,6 +7,8 @@ import PRPilotModels
 
 struct SettingsView: View {
     @Bindable var model: AppModel
+    /// `NSApp.delegate` is SwiftUI's own object, so the app passes its delegate's work in.
+    let reconcileGateway: () -> Void
 
     var body: some View {
         TabView {
@@ -25,7 +27,7 @@ struct SettingsView: View {
             CoordinatorSettingsTab(model: model)
                 .tabItem { Label("Coordinator", systemImage: "list.number") }
 
-            RemoteSettingsTab(model: model)
+            RemoteSettingsTab(model: model, reconcileGateway: reconcileGateway)
                 .tabItem { Label("Remote", systemImage: "iphone") }
         }
         .frame(width: 560, height: 520)
@@ -646,6 +648,7 @@ private struct CoordinatorSettingsTab: View {
 
 private struct RemoteSettingsTab: View {
     let model: AppModel
+    let reconcileGateway: () -> Void
 
     @State private var enabled = false
     @State private var port = 8776
@@ -829,7 +832,7 @@ private struct RemoteSettingsTab: View {
         updated.gatewayMCPEnabled = mcpEnabled
         Task {
             await model.updateSettings(updated)
-            (NSApp.delegate as? AppDelegate)?.reconcileGateway(model: model)
+            reconcileGateway()
         }
     }
 

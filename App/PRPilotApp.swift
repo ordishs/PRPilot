@@ -95,7 +95,7 @@ struct PRPilotApp: App {
 
         Settings {
             if let model {
-                SettingsView(model: model)
+                SettingsView(model: model) { appDelegate.reconcileGateway(model: model) }
                     .preferredColorScheme(model.settings.appearance.colorScheme)
             } else {
                 Text("Loading…")
