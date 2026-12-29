@@ -84,6 +84,10 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
     public var canClearAgentBadge: Bool
     public var canClearAuthorBadge: Bool
     public var canClearLimit: Bool
+    public var worktreePath: String?
+    public var canRebase: Bool
+    public var canPush: Bool
+    public var canClearReviewerBadge: Bool
 
     public init(
         pane: String = "github",
@@ -98,7 +102,11 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         sessionID: String? = nil,
         canClearAgentBadge: Bool = false,
         canClearAuthorBadge: Bool = false,
-        canClearLimit: Bool = false
+        canClearLimit: Bool = false,
+        worktreePath: String? = nil,
+        canRebase: Bool = false,
+        canPush: Bool = false,
+        canClearReviewerBadge: Bool = false
     ) {
         self.pane = pane
         self.paneState = paneState
@@ -113,6 +121,10 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         self.canClearAgentBadge = canClearAgentBadge
         self.canClearAuthorBadge = canClearAuthorBadge
         self.canClearLimit = canClearLimit
+        self.worktreePath = worktreePath
+        self.canRebase = canRebase
+        self.canPush = canPush
+        self.canClearReviewerBadge = canClearReviewerBadge
     }
 
     public static let empty = GatewayDetail()
@@ -313,6 +325,89 @@ public struct GatewayListing: Codable, Sendable, Equatable {
     )
 }
 
+/// What the Mac lets a remote caller do. Each switch is set on the Mac only.
+public struct GatewayAccess: Codable, Sendable, Equatable {
+    public var allowPrompts: Bool
+    public var allowControl: Bool
+    public var allowMCP: Bool
+
+    public init(allowPrompts: Bool = false, allowControl: Bool = false, allowMCP: Bool = false) {
+        self.allowPrompts = allowPrompts
+        self.allowControl = allowControl
+        self.allowMCP = allowMCP
+    }
+}
+
+public struct GatewayNextUp: Codable, Sendable, Equatable {
+    public var id: String
+    public var kase: String
+    public var reason: String
+    public var step: String
+    public var stepLabel: String
+
+    public init(id: String, kase: String, reason: String, step: String, stepLabel: String) {
+        self.id = id
+        self.kase = kase
+        self.reason = reason
+        self.step = step
+        self.stepLabel = stepLabel
+    }
+}
+
+public struct GatewayLogEntry: Codable, Sendable, Equatable {
+    public var at: Date
+    public var itemID: String
+    public var title: String
+    public var action: String
+    public var result: String
+
+    public init(at: Date, itemID: String, title: String, action: String, result: String) {
+        self.at = at
+        self.itemID = itemID
+        self.title = title
+        self.action = action
+        self.result = result
+    }
+}
+
+public struct GatewayRepo: Codable, Sendable, Equatable {
+    public var identity: String
+    public var path: String
+    public var defaultBase: String
+
+    public init(identity: String, path: String, defaultBase: String) {
+        self.identity = identity
+        self.path = path
+        self.defaultBase = defaultBase
+    }
+}
+
+/// The state that belongs to no single item: the coordinator panel and the registered clones.
+public struct GatewayWorkspace: Codable, Sendable, Equatable {
+    public var auto: Bool
+    public var nextUp: [GatewayNextUp]
+    public var autoLog: [GatewayLogEntry]
+    public var coordinatorRunning: Bool
+    public var coordinatorError: String?
+    public var repos: [GatewayRepo]
+
+    public init(
+        auto: Bool = false,
+        nextUp: [GatewayNextUp] = [],
+        autoLog: [GatewayLogEntry] = [],
+        coordinatorRunning: Bool = false,
+        coordinatorError: String? = nil,
+        repos: [GatewayRepo] = []
+    ) {
+        self.auto = auto
+        self.nextUp = nextUp
+        self.autoLog = autoLog
+        self.coordinatorRunning = coordinatorRunning
+        self.coordinatorError = coordinatorError
+        self.repos = repos
+    }
+}
+
 public struct GatewaySnapshot: Codable, Sendable, Equatable {
     public var generatedAt: Date
     public var gatewayVersion: Int
@@ -321,6 +416,8 @@ public struct GatewaySnapshot: Codable, Sendable, Equatable {
     public var sections: [GatewaySection]
     public var listing: GatewayListing
     public var warnings: [String]
+    public var access: GatewayAccess
+    public var workspace: GatewayWorkspace
 
     public init(
         generatedAt: Date,
@@ -329,7 +426,9 @@ public struct GatewaySnapshot: Codable, Sendable, Equatable {
         login: String?,
         sections: [GatewaySection],
         listing: GatewayListing = .empty,
-        warnings: [String]
+        warnings: [String],
+        access: GatewayAccess = GatewayAccess(),
+        workspace: GatewayWorkspace = GatewayWorkspace()
     ) {
         self.generatedAt = generatedAt
         self.gatewayVersion = gatewayVersion
@@ -338,5 +437,7 @@ public struct GatewaySnapshot: Codable, Sendable, Equatable {
         self.sections = sections
         self.listing = listing
         self.warnings = warnings
+        self.access = access
+        self.workspace = workspace
     }
 }

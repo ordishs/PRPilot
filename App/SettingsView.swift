@@ -651,6 +651,8 @@ private struct RemoteSettingsTab: View {
     @State private var port = 8776
     @State private var bindScope: GatewayBindScope = .loopback
     @State private var allowPrompts = false
+    @State private var allowControl = false
+    @State private var mcpEnabled = false
     @State private var revealToken = false
     @State private var token = ""
     @State private var confirmingRegenerate = false
@@ -660,6 +662,10 @@ private struct RemoteSettingsTab: View {
     private var proxyTarget: String { "http://\(boundAddress):\(port)" }
 
     private var serveCommand: String { "tailscale serve --bg \(port)" }
+
+    private var mcpCommand: String {
+        "claude mcp add --transport http prpilot \(proxyTarget)/mcp --header \"Authorization: Bearer <token>\""
+    }
 
     var body: some View {
         Form {
@@ -708,6 +714,26 @@ private struct RemoteSettingsTab: View {
                        + "answer an agent that is waiting for you.")
                     .font(.caption)
                     .foregroundStyle(allowPrompts ? .orange : .secondary)
+
+                Toggle("Allow git and destructive actions from the web", isOn: $allowControl)
+                Text("Lets a web client rebase, push, discard local changes, create tasks and run "
+                     + "the coordinator.")
+                    .font(.caption)
+                    .foregroundStyle(allowControl ? .orange : .secondary)
+            }
+
+            Section("MCP server") {
+                Toggle("Let AI agents drive PR Pilot over MCP", isOn: $mcpEnabled)
+                Text("An agent with the pairing token can do everything this app can, including "
+                     + "push branches and permanently delete uncommitted work. It needs the gateway.")
+                    .font(.caption)
+                    .foregroundStyle(mcpEnabled ? .orange : .secondary)
+
+                if mcpEnabled {
+                    LabeledContent("Claude Code") {
+                        copyableMonospaced(mcpCommand)
+                    }
+                }
             }
 
             Section(bindScope == .tailnet ? "Point your reverse proxy here" : "Publish on your tailnet") {
@@ -782,11 +808,15 @@ private struct RemoteSettingsTab: View {
             port = model.settings.gatewayPort
             bindScope = model.settings.gatewayBindScope
             allowPrompts = model.settings.gatewayAllowPrompts
+            allowControl = model.settings.gatewayAllowControl
+            mcpEnabled = model.settings.gatewayMCPEnabled
         }
         .onChange(of: enabled) { _, _ in commit() }
         .onChange(of: port) { _, _ in commit() }
         .onChange(of: bindScope) { _, _ in commit() }
         .onChange(of: allowPrompts) { _, _ in commit() }
+        .onChange(of: allowControl) { _, _ in commit() }
+        .onChange(of: mcpEnabled) { _, _ in commit() }
     }
 
     private func commit() {
@@ -795,6 +825,8 @@ private struct RemoteSettingsTab: View {
         updated.gatewayPort = max(1024, min(65535, port))
         updated.gatewayBindScope = bindScope
         updated.gatewayAllowPrompts = allowPrompts
+        updated.gatewayAllowControl = allowControl
+        updated.gatewayMCPEnabled = mcpEnabled
         Task {
             await model.updateSettings(updated)
             (NSApp.delegate as? AppDelegate)?.reconcileGateway(model: model)

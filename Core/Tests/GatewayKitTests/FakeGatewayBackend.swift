@@ -8,6 +8,8 @@ final class FakeGatewayBackend: GatewayBackend {
     var nextMessage: String?
     var login: String? = "ordishs"
     var sections: [GatewaySection] = []
+    var access = GatewayAccess()
+    var workspace = GatewayWorkspace()
     var cannedTranscript: GatewayTranscript?
     var cannedThread: GatewayThread?
     private(set) var threadRequests: [String] = []
@@ -19,7 +21,9 @@ final class FakeGatewayBackend: GatewayBackend {
             appVersion: "test",
             login: login,
             sections: sections,
-            warnings: []
+            warnings: [],
+            access: access,
+            workspace: workspace
         )
     }
 

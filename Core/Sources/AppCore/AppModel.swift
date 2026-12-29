@@ -151,7 +151,7 @@ public final class AppModel {
     private let diffLoader: DiffLoading
     private let worktreeProvider: WorktreeProviding
     private let cloneRegistrar: CloneRegistering
-    private let worktreeOps: WorktreeManaging
+    let worktreeOps: WorktreeManaging
     private let claudePath: String
     private let notificationPoster: NotificationPosting
     private let statusReader: AgentStatusReader

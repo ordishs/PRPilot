@@ -136,7 +136,7 @@ private let authHeaders: HTTPFields = [.authorization: "Bearer \(testToken)"]
     #expect(await backend.received.isEmpty)
 }
 
-@Test func aGitCommandCannotBeDecodedSoItIsRejectedAsBadRequest() async throws {
+@Test func aGitCommandIsRefusedUnlessTheMacAllowsControl() async throws {
     let backend = await FakeGatewayBackend()
     let app = await makeApp(backend)
     let body = #"{"commandID":"c-1","command":{"type":"push","id":"a#1"}}"#
@@ -148,7 +148,9 @@ private let authHeaders: HTTPFields = [.authorization: "Bearer \(testToken)"]
             headers: authHeaders,
             body: ByteBuffer(string: body)
         ) { response in
-            #expect(response.status == .badRequest)
+            #expect(response.status == .ok)
+            let result = try GatewayCoding.decoder.decode(GatewayCommandResult.self, from: Data(buffer: response.body))
+            #expect(result.status == .rejected)
         }
     }
 

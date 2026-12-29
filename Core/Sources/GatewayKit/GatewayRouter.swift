@@ -130,10 +130,37 @@ public enum GatewayRouter {
                 return json(try encoder.encode(cached))
             }
 
-            let result = await backend.perform(envelope.command)
+            let result: GatewayCommandResult
+            if let refusal = await webRefusal(envelope.command, backend: backend) {
+                result = refusal
+            } else {
+                result = await backend.perform(envelope.command)
+            }
             await ledger.record(result, for: envelope.commandID)
             broadcaster?.poke()
             return json(try encoder.encode(result))
+        }
+
+        let mcp = router.group("/mcp").add(middleware: GatewayAuthMiddleware(verifier: verifier))
+
+        mcp.post { request, _ -> Response in
+            guard await MainActor.run(body: { backend.snapshot().access.allowMCP }) else {
+                throw HTTPError(.notFound)
+            }
+            guard originIsAllowed(request) else { throw HTTPError(.forbidden) }
+
+            var request = request
+            let body = try await request.collectBody(upTo: 256 * 1024)
+
+            guard let reply = await MCPServer.handle(Data(buffer: body), backend: backend, appVersion: appVersion) else {
+                return Response(status: .accepted)
+            }
+            broadcaster?.poke()
+            return json(reply)
+        }
+
+        mcp.get { _, _ -> Response in
+            Response(status: .methodNotAllowed)
         }
 
         // Static files carry no token, because they hold no data. Every byte of state comes
@@ -158,6 +185,33 @@ public enum GatewayRouter {
         }
 
         return router
+    }
+
+    @MainActor
+    static func webRefusal(_ command: GatewayCommand, backend: any GatewayBackend) -> GatewayCommandResult? {
+        let snapshot = backend.snapshot()
+        let message: String
+
+        if command.requiresControl, !snapshot.access.allowControl {
+            message = "Remote control is off. Turn it on at the Mac, in Settings, Remote."
+        } else if case .sendPrompt = command, !snapshot.access.allowPrompts {
+            message = "Prompting from the phone is off. Turn it on at the Mac, in Settings, Remote."
+        } else {
+            return nil
+        }
+
+        return GatewayCommandResult(status: .rejected, message: message, snapshot: snapshot)
+    }
+
+    /// A browser sends `Origin`; other MCP clients send none. A page from another host must
+    /// not reach the tools, even when it has found the token.
+    static func originIsAllowed(_ request: Request) -> Bool {
+        guard let origin = request.headers[.origin] else { return true }
+        guard let host = URL(string: origin)?.host else { return false }
+
+        let own = request.head.authority.flatMap { URL(string: "http://\($0)")?.host }
+
+        return host == own || host == "localhost" || host == "127.0.0.1"
     }
 
     static func json(_ data: Data) -> Response {

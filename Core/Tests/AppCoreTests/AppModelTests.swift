@@ -5592,16 +5592,57 @@ private func gatewayModel(_ store: ReviewStore) -> AppModel {
 
 // MARK: - Transcript and prompt sending
 
-@Test @MainActor func promptingIsRefusedUnlessTheUserTurnedItOn() async throws {
-    let store = try ReviewStore(fileURL: tempStoreURL())
-    try await store.upsertItem(sampleReview())
-    let model = gatewayModel(store)
+@Test @MainActor func anMCPClientDrivesTheRealModelOverARealSocket() async throws {
+    let item = editableItem()
+    let model = try await stepModel(seed: [item])
+    var settings = model.settings
+    settings.gatewayMCPEnabled = true
+    await model.updateSettings(settings)
+    let port = 18_791
+    let service = GatewayService(backend: model, port: port, token: "live", appVersion: "live")
+    service.start()
+    defer { service.stop() }
+    try await Task.sleep(for: .milliseconds(400))
+
+    func rpc(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mcp")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer live", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["jsonrpc": "2.0", "id": 1, "method": method, "params": params]
+        )
+        let (data, _) = try await URLSession.shared.data(for: request)
+        let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return reply?["result"] as? [String: Any] ?? [:]
+    }
+    func text(_ result: [String: Any]) -> String {
+        (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+    }
+
+    let hello = try await rpc("initialize", ["protocolVersion": "2025-06-18"])
+    let labelled = try await rpc("tools/call", ["name": "set_label", "arguments": ["id": item.id, "label": "from-agent"]])
+    let listed = try await rpc("tools/call", ["name": "get_item", "arguments": ["id": item.id]])
+    let unknown = try await rpc("tools/call", ["name": "push", "arguments": ["id": "nope"]])
+
+    #expect(hello["protocolVersion"] as? String == "2025-06-18")
+    #expect(labelled["isError"] as? Bool == false)
+    #expect(model.reviews.first?.label == "from-agent")
+    #expect(text(listed).contains("from-agent"))
+    #expect(unknown["isError"] as? Bool == true)
+}
+
+@Test @MainActor func theSnapshotReportsTheRemoteAccessSwitches() async throws {
+    let model = gatewayModel(try ReviewStore(fileURL: tempStoreURL()))
     await model.load()
+    #expect(model.snapshot().access == GatewayAccess())
 
-    let result = await model.perform(.sendPrompt(id: sampleReviewID, text: "carry on"))
+    var settings = model.settings
+    settings.gatewayAllowPrompts = true
+    settings.gatewayAllowControl = true
+    settings.gatewayMCPEnabled = true
+    await model.updateSettings(settings)
 
-    #expect(result.status == .rejected)
-    #expect(result.message?.contains("off") == true)
+    #expect(model.snapshot().access == GatewayAccess(allowPrompts: true, allowControl: true, allowMCP: true))
 }
 
 @Test @MainActor func promptingWithNoLiveSessionIsRefusedEvenWhenAllowed() async throws {
@@ -6865,4 +6906,143 @@ private func stateFile(_ directory: URL) throws -> [String: Any] {
     _ = await model.performStep(.continueWork, row: rowFor(item, .issueInProgress, step: .continueWork), auto: false)
 
     #expect(paneWhenSelectionChanged == .claude)
+}
+
+private func temporaryWorktree() throws -> String {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("wt-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url.path
+}
+
+@Test @MainActor func aRemotePushPushesTheBranch() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    await ops.set(currentBranchResult: "feat/x")
+    await ops.set(aheadBehindDefaultResult: (1, 0))
+    let model = try await stepModel(seed: [item], ops: ops)
+    await model.refreshPushability(for: item.id)
+
+    let result = await model.perform(.push(id: item.id))
+
+    #expect(result.status == .accepted)
+    #expect(await ops.recordedPushCalls.count == 1)
+}
+
+@Test @MainActor func aRemotePushWithNothingToPushIsRefused() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    let model = try await stepModel(seed: [item], ops: ops)
+
+    let result = await model.perform(.push(id: item.id))
+
+    #expect(result.status == .rejected)
+    #expect(await ops.recordedPushCalls.isEmpty)
+}
+
+@Test @MainActor func aRemoteRebaseReportsItsConflicts() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    await ops.set(rebaseResult: .conflicts(["a.swift"]))
+    let model = try await stepModel(seed: [item], ops: ops)
+
+    let result = await model.perform(.rebase(id: item.id))
+
+    #expect(result.status == .rejected)
+    #expect(result.message?.contains("a.swift") == true)
+    #expect(result.snapshot.sections.flatMap(\.items).first?.detail.rebase?.files == ["a.swift"])
+
+    let abort = await model.perform(.abortRebase(id: item.id))
+
+    #expect(abort.status == .accepted)
+    #expect(await ops.abortedRebases == 1)
+}
+
+@Test @MainActor func aRemoteGitCommandForAnUnknownItemIsRefused() async throws {
+    let model = try await stepModel(seed: [])
+
+    for command in [GatewayCommand.rebase(id: "x"), .continueRebase(id: "x"), .abortRebase(id: "x"), .push(id: "x"),
+                    .discardLocalChanges(id: "x"), .removeItem(id: "x", force: true), .runStep(id: "x"),
+                    .markReviewerUpdateSeen(id: "x")] {
+        let result = await model.perform(command)
+
+        #expect(result.status == .rejected, "\(command)")
+    }
+}
+
+@Test @MainActor func aRemoteRemoveRefusesYourOwnDirtyWorktreeUnlessForced() async throws {
+    let path = try temporaryWorktree()
+    let item = editableItem(worktreePath: path)
+    let ops = StubWorktreeOps()
+    await ops.set(localChangesResult: ["a.swift"])
+    let model = try await stepModel(seed: [item], ops: ops)
+
+    let refused = await model.perform(.removeItem(id: item.id, force: false))
+
+    #expect(refused.status == .rejected)
+    #expect(model.reviews.count == 1)
+    #expect(FileManager.default.fileExists(atPath: path))
+
+    let forced = await model.perform(.removeItem(id: item.id, force: true))
+
+    #expect(forced.status == .accepted)
+    #expect(model.reviews.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: path))
+}
+
+@Test @MainActor func aRemoteDiscardNeedsLocalChangesTheMacWouldAlsoOffer() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    let model = try await stepModel(seed: [item], ops: ops)
+
+    let result = await model.perform(.discardLocalChanges(id: item.id))
+
+    #expect(result.status == .rejected)
+    #expect(await ops.discardedPaths.isEmpty)
+}
+
+@Test @MainActor func aRemoteSortAndHideParkedAreStored() async throws {
+    let model = try await stepModel(seed: [])
+
+    let sorted = await model.perform(.setSort(sort: SidebarSort.byAuthor.rawValue))
+    let hidden = await model.perform(.setHideParked(enabled: true))
+    let bad = await model.perform(.setSort(sort: "sideways"))
+
+    #expect(sorted.status == .accepted)
+    #expect(hidden.status == .accepted)
+    #expect(bad.status == .rejected)
+    #expect(model.settings.sidebarSort == .byAuthor)
+    #expect(model.settings.hideParked)
+}
+
+@Test @MainActor func aRemoteAutoSwitchReachesTheSnapshot() async throws {
+    let model = try await stepModel(seed: [])
+
+    let result = await model.perform(.setAuto(enabled: true))
+
+    #expect(result.status == .accepted)
+    #expect(result.snapshot.workspace.auto)
+}
+
+@Test @MainActor func aFailedRemoteCommandDoesNotPoisonTheNextOne() async throws {
+    let item = editableItem()
+    let model = try await stepModel(seed: [item])
+
+    let failed = await model.perform(.createTask(repo: "github.com/no/repo", branch: "feat/y"))
+    let next = await model.perform(.setLabel(id: item.id, label: "mine"))
+
+    #expect(failed.status == .rejected)
+    #expect(failed.message?.contains("registered repository") == true)
+    #expect(next.status == .accepted)
+}
+
+@Test @MainActor func theSnapshotCarriesTheWorktreeAndRebaseChoices() async throws {
+    let item = editableItem()
+    let model = try await stepModel(seed: [item])
+
+    let detail = model.snapshot().sections.flatMap(\.items).first?.detail
+
+    #expect(detail?.worktreePath == "/tmp/wt")
+    #expect(detail?.canRebase == true)
+    #expect(detail?.canPush == false)
 }

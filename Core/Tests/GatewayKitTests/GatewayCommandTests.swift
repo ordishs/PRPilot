@@ -77,12 +77,12 @@ private func decode(_ json: String) throws -> GatewayCommand {
     }
 }
 
-@Test func aGitCommandTypeIsRejectedBecauseNoCaseEncodesOne() {
+@Test func aCommandTypeWithNoCaseIsRejected() {
     #expect(throws: DecodingError.self) {
-        try decode(#"{"type":"push","id":"a#1"}"#)
+        try decode(#"{"type":"forcePush","id":"a#1"}"#)
     }
     #expect(throws: DecodingError.self) {
-        try decode(#"{"type":"rebase","id":"a#1"}"#)
+        try decode(#"{"type":"merge","id":"a#1"}"#)
     }
 }
 

@@ -91,6 +91,11 @@ public struct Settings: Codable, Sendable, Equatable {
     /// is a different risk from driving an agent that runs with permissions skipped: with
     /// this on, whoever holds the token can tell Claude to do anything in your worktrees.
     public var gatewayAllowPrompts: Bool
+    /// Whether the web client may open an agent terminal and run git or destructive commands.
+    public var gatewayAllowControl: Bool
+    /// Whether the MCP endpoint answers. An agent that connects can do everything the app
+    /// can, including delete uncommitted work.
+    public var gatewayMCPEnabled: Bool
     /// Whether the coordinator starts the next step itself. Off by default: it notifies and
     /// offers the step instead.
     public var coordinatorAuto: Bool
@@ -160,6 +165,8 @@ public struct Settings: Codable, Sendable, Equatable {
         case gatewayPort
         case gatewayBindScope
         case gatewayAllowPrompts
+        case gatewayAllowControl
+        case gatewayMCPEnabled
         case coordinatorAuto
         case ciFixPromptTemplate
         case changesFixPromptTemplate
@@ -214,6 +221,8 @@ public struct Settings: Codable, Sendable, Equatable {
         gatewayPort: Int = 8776,
         gatewayBindScope: GatewayBindScope = .loopback,
         gatewayAllowPrompts: Bool = false,
+        gatewayAllowControl: Bool = false,
+        gatewayMCPEnabled: Bool = false,
         coordinatorAuto: Bool = false,
         ciFixPromptTemplate: String = Settings.defaultCIFixPromptTemplate,
         changesFixPromptTemplate: String = Settings.defaultChangesFixPromptTemplate,
@@ -266,6 +275,8 @@ public struct Settings: Codable, Sendable, Equatable {
         self.gatewayPort = gatewayPort
         self.gatewayBindScope = gatewayBindScope
         self.gatewayAllowPrompts = gatewayAllowPrompts
+        self.gatewayAllowControl = gatewayAllowControl
+        self.gatewayMCPEnabled = gatewayMCPEnabled
         self.coordinatorAuto = coordinatorAuto
         self.ciFixPromptTemplate = ciFixPromptTemplate
         self.changesFixPromptTemplate = changesFixPromptTemplate
@@ -342,6 +353,8 @@ public struct Settings: Codable, Sendable, Equatable {
         gatewayPort = try c.decodeIfPresent(Int.self, forKey: .gatewayPort) ?? 8776
         gatewayBindScope = try c.decodeIfPresent(GatewayBindScope.self, forKey: .gatewayBindScope) ?? .loopback
         gatewayAllowPrompts = try c.decodeIfPresent(Bool.self, forKey: .gatewayAllowPrompts) ?? false
+        gatewayAllowControl = try c.decodeIfPresent(Bool.self, forKey: .gatewayAllowControl) ?? false
+        gatewayMCPEnabled = try c.decodeIfPresent(Bool.self, forKey: .gatewayMCPEnabled) ?? false
         coordinatorAuto = try c.decodeIfPresent(Bool.self, forKey: .coordinatorAuto) ?? false
         ciFixPromptTemplate = try c.decodeIfPresent(String.self, forKey: .ciFixPromptTemplate)
             ?? Settings.defaultCIFixPromptTemplate

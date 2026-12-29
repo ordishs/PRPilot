@@ -193,6 +193,16 @@ public enum GatewayProjection {
         )
     }
 
+    public static func stepLabel(_ step: NextUpStep) -> String {
+        switch step {
+        case .startReview: return "Start review"
+        case .startFix: return "Start fix"
+        case .rebase: return "Rebase"
+        case .continueWork: return "Continue"
+        case .open: return "Open"
+        }
+    }
+
     /// `AppModel.removeReview` deletes the worktree from disk, including uncommitted work.
     /// On a phone that is one mis-tap, so a dirty worktree can only be removed at the Mac.
     public static func removalRefusal(localChanges: Int) -> String? {

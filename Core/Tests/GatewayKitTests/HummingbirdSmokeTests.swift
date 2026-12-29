@@ -16,7 +16,7 @@ import HummingbirdTesting
     }
 }
 
-// Version 3 added the per-item detail and the setAgent command.
-@Test func gatewayVersionIsThree() {
-    #expect(GatewayVersion.current == 3)
+// Version 4 added the git and coordinator commands, the access switches and the workspace.
+@Test func gatewayVersionIsFour() {
+    #expect(GatewayVersion.current == 4)
 }

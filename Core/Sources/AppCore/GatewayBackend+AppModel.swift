@@ -50,11 +50,19 @@ extension AppModel: GatewayBackend {
                 defaultAgent: settings.defaultAgent,
                 failoverAgent: settings.failoverAgent
             ),
-            warnings: discoveryWarnings
+            warnings: discoveryWarnings,
+            access: GatewayAccess(
+                allowPrompts: settings.gatewayAllowPrompts,
+                allowControl: settings.gatewayAllowControl,
+                allowMCP: settings.gatewayMCPEnabled
+            ),
+            workspace: gatewayWorkspace()
         )
     }
 
     public func perform(_ command: GatewayCommand) async -> GatewayCommandResult {
+        let errorBefore = errorMessage
+
         switch command {
         case .refreshAll:
             await refreshAllNow()
@@ -150,19 +158,95 @@ extension AppModel: GatewayBackend {
             }
             await setAgent(kind, for: id)
 
-        case .removeItem(let id):
-            if let refusal = GatewayProjection.removalRefusal(localChanges: worktreeLocalChanges[id] ?? 0) {
+        case .removeItem(let id, let force):
+            guard let work = item(id) else { return rejection("no such item") }
+            if !force, let refusal = await removalRefusal(for: work) {
                 return rejection(refusal)
             }
             await removeReview(id: id)
 
-        case .sendPrompt(let id, let text):
-            // Off unless the user turned it on. Reading the queue and driving an agent that
-            // runs with permissions skipped are different risks, so they are different
-            // switches.
-            guard settings.gatewayAllowPrompts else {
-                return rejection("Prompting from the phone is off. Turn it on in Settings, Remote.")
+        case .markReviewerUpdateSeen(let id):
+            guard item(id) != nil else { return rejection("no such item") }
+            await markReviewerUpdateSeen(id: id)
+
+        case .rebase(let id):
+            guard let work = item(id) else { return rejection("no such item") }
+            guard canRebase(work) else { return rejection("this item has no branch of yours to rebase") }
+            await rebase(id: id)
+            if let failure = rebaseFailure(id) { return rejection(failure) }
+
+        case .continueRebase(let id):
+            guard item(id) != nil, rebaseStates[id] != nil else { return rejection("no rebase in progress") }
+            await continueRebase(id: id)
+            if let failure = rebaseFailure(id) { return rejection(failure) }
+
+        case .abortRebase(let id):
+            guard item(id) != nil, rebaseStates[id] != nil else { return rejection("no rebase in progress") }
+            await abortRebase(id: id)
+
+        case .push(let id):
+            guard item(id) != nil else { return rejection("no such item") }
+            guard pushability[id]?.canPush == true else { return rejection("nothing to push") }
+            await push(id: id)
+
+        case .discardLocalChanges(let id):
+            guard item(id) != nil, (worktreeLocalChanges[id] ?? 0) > 0 else {
+                return rejection("no local changes to discard")
             }
+            await discardLocalChanges(id: id)
+
+        case .createTask(let repo, let branch):
+            await createTask(repoKey: repo, branch: branch)
+
+        case .registerClone(let path):
+            await registerLocalClone(at: path)
+
+        case .removeRepo(let repo):
+            guard registeredRepos.contains(where: { $0.remoteIdentity == repo }) else {
+                return rejection("no such repository")
+            }
+            await removeRegisteredRepo(remoteIdentity: repo)
+
+        case .pruneWorktrees:
+            let removed = await pruneOrphanedWorktrees()
+            if errorMessage == errorBefore {
+                return accepted("Removed \(removed) unused worktree\(removed == 1 ? "" : "s").")
+            }
+
+        case .runStep(let id):
+            guard let row = nextUpRows.first(where: { $0.itemID == id }) else {
+                return rejection("no next step for this item")
+            }
+            switch await performStep(row.step, row: row, auto: false) {
+            case .done(let message): return accepted(message)
+            case .failed(let message): return rejection(message)
+            }
+
+        case .setAuto(let enabled):
+            var updated = settings
+            updated.coordinatorAuto = enabled
+            await updateSettings(updated)
+            await runCoordinatorPass()
+
+        case .startCoordinator:
+            await startCoordinator()
+            if let error = coordinatorError { return rejection(error) }
+
+        case .stopCoordinator:
+            stopCoordinator()
+
+        case .setSort(let sort):
+            guard let mode = SidebarSort(rawValue: sort) else { return rejection("unknown sort \(sort)") }
+            var updated = settings
+            updated.sidebarSort = mode
+            await updateSettings(updated)
+
+        case .setHideParked(let enabled):
+            var updated = settings
+            updated.hideParked = enabled
+            await updateSettings(updated)
+
+        case .sendPrompt(let id, let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return rejection("nothing to send")
@@ -175,7 +259,7 @@ extension AppModel: GatewayBackend {
 
         // `AppModel` reports failure by setting `errorMessage` rather than throwing, so the
         // gateway reads it back to decide whether the command actually worked.
-        if let error = errorMessage {
+        if let error = errorMessage, error != errorBefore {
             return rejection(error)
         }
         return GatewayCommandResult(status: .accepted, snapshot: snapshot())
@@ -245,6 +329,57 @@ extension AppModel: GatewayBackend {
         }
     }
 
+    private func item(_ id: String) -> WorkItem? {
+        reviews.first { $0.id == id }
+    }
+
+    func canRebase(_ work: WorkItem) -> Bool {
+        work.category(myLogin: currentLogin) != .reviewRequest
+            && work.headBranch != nil
+            && work.worktreePath != nil
+    }
+
+    private func rebaseFailure(_ id: String) -> String? {
+        switch rebaseStates[id] {
+        case .conflicted(let files): return "Rebase stopped on conflicts: \(files.joined(separator: ", "))"
+        case .failed(let message): return "Rebase failed: \(message)"
+        case nil: return nil
+        }
+    }
+
+    /// The sidebar counts local changes for review requests only, so a remove from a distance
+    /// asks git itself. Your own branch is the one that can hold work found nowhere else.
+    private func removalRefusal(for work: WorkItem) async -> String? {
+        guard let path = work.worktreePath, FileManager.default.fileExists(atPath: path) else { return nil }
+        guard let changes = try? await worktreeOps.localChanges(worktreePath: path) else {
+            return "The worktree could not be checked for local changes. Remove it at the Mac."
+        }
+        return GatewayProjection.removalRefusal(localChanges: changes.count)
+    }
+
+    func gatewayWorkspace() -> GatewayWorkspace {
+        GatewayWorkspace(
+            auto: settings.coordinatorAuto,
+            nextUp: nextUpRows.map {
+                GatewayNextUp(
+                    id: $0.itemID,
+                    kase: String(describing: $0.kase),
+                    reason: $0.reason,
+                    step: $0.step.rawValue,
+                    stepLabel: GatewayProjection.stepLabel($0.step)
+                )
+            },
+            autoLog: autoLog.suffix(50).map {
+                GatewayLogEntry(at: $0.at, itemID: $0.itemID, title: $0.title, action: $0.action, result: $0.result)
+            },
+            coordinatorRunning: coordinatorSession != nil,
+            coordinatorError: coordinatorError,
+            repos: registeredRepos.map {
+                GatewayRepo(identity: $0.remoteIdentity, path: $0.localClonePath, defaultBase: $0.defaultBase)
+            }
+        )
+    }
+
     private func rejection(_ message: String) -> GatewayCommandResult {
         GatewayCommandResult(status: .rejected, message: message, snapshot: snapshot())
     }
@@ -283,7 +418,11 @@ extension AppModel {
             sessionID: work.claudeSessionID,
             canClearAgentBadge: work.awaitsMyResponse(myLogin: currentLogin),
             canClearAuthorBadge: work.prRef != nil && hasUnseenAuthorUpdate(work),
-            canClearLimit: work.agentLimitedAt != nil
+            canClearLimit: work.agentLimitedAt != nil,
+            worktreePath: work.worktreePath,
+            canRebase: canRebase(work),
+            canPush: pushability[work.id]?.canPush ?? false,
+            canClearReviewerBadge: work.prRef != nil && hasUnseenReviewerUpdate(work)
         )
     }
 

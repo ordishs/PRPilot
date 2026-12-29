@@ -1,13 +1,14 @@
 import Foundation
 
-/// Every command the phone can send.
+/// Every command the web client and the MCP server can send.
 ///
-/// There is deliberately no case for `push`, `rebase`, `continueRebase` or `abortRebase`.
-/// A request cannot reach a git action, because no case encodes one.
+/// The cases that rewrite git history, run an agent unattended or delete files report
+/// `requiresControl`, and the web client may send them only when the Mac allows it.
 public enum GatewayCommand: Codable, Sendable, Hashable {
     case refreshAll
     case refreshItem(id: String)
     case markAuthorUpdateSeen(id: String)
+    case markReviewerUpdateSeen(id: String)
     case clearWaiting(id: String)
     case setPane(id: String, pane: String)
     case startSession(id: String, forceFresh: Bool)
@@ -20,70 +21,86 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
     case setLabel(id: String, label: String?)
     case setDisabled(id: String, disabled: Bool)
     case setAgent(id: String, agent: String?)
-    case removeItem(id: String)
+    case removeItem(id: String, force: Bool = false)
     /// Type a line into the running agent, as if at the keyboard.
     case sendPrompt(id: String, text: String)
+    case rebase(id: String)
+    case continueRebase(id: String)
+    case abortRebase(id: String)
+    case push(id: String)
+    case discardLocalChanges(id: String)
+    case createTask(repo: String, branch: String)
+    case registerClone(path: String)
+    case removeRepo(repo: String)
+    case pruneWorktrees
+    case runStep(id: String)
+    case setAuto(enabled: Bool)
+    case startCoordinator
+    case stopCoordinator
+    case setSort(sort: String)
+    case setHideParked(enabled: Bool)
+
+    public var requiresControl: Bool {
+        switch self {
+        case .rebase, .continueRebase, .abortRebase, .push, .discardLocalChanges, .createTask,
+             .registerClone, .removeRepo, .pruneWorktrees, .runStep, .setAuto, .startCoordinator:
+            return true
+        case .removeItem(_, let force):
+            return force
+        default:
+            return false
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case type, id, url, pane, status, label, disabled, forceFresh, text, agent
+        case force, repo, branch, path, enabled, sort
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let type = try c.decode(String.self, forKey: .type)
 
-        func id() throws -> String { try c.decode(String.self, forKey: .id) }
+        func string(_ key: CodingKeys) throws -> String { try c.decode(String.self, forKey: key) }
+        func optional(_ key: CodingKeys) throws -> String? { try c.decodeIfPresent(String.self, forKey: key) }
+        func bool(_ key: CodingKeys) throws -> Bool { try c.decode(Bool.self, forKey: key) }
+        func flag(_ key: CodingKeys) throws -> Bool { try c.decodeIfPresent(Bool.self, forKey: key) ?? false }
+        func id() throws -> String { try string(.id) }
 
         switch type {
-        case "refreshAll":
-            self = .refreshAll
-        case "refreshItem":
-            self = .refreshItem(id: try id())
-        case "markAuthorUpdateSeen":
-            self = .markAuthorUpdateSeen(id: try id())
-        case "clearWaiting":
-            self = .clearWaiting(id: try id())
-        case "setPane":
-            self = .setPane(id: try id(), pane: try c.decode(String.self, forKey: .pane))
-        case "startSession":
-            self = .startSession(
-                id: try id(),
-                forceFresh: try c.decodeIfPresent(Bool.self, forKey: .forceFresh) ?? false
-            )
-        case "clearSession":
-            self = .clearSession(id: try id())
-        case "clearAgentLimit":
-            self = .clearAgentLimit(id: try id())
-        case "handOver":
-            self = .handOver(id: try id())
-        case "addPR":
-            self = .addPR(url: try c.decode(String.self, forKey: .url))
-        case "addIssue":
-            self = .addIssue(url: try c.decode(String.self, forKey: .url))
-        case "setIssueStatus":
-            self = .setIssueStatus(
-                id: try id(),
-                status: try c.decodeIfPresent(String.self, forKey: .status)
-            )
-        case "setLabel":
-            self = .setLabel(
-                id: try id(),
-                label: try c.decodeIfPresent(String.self, forKey: .label)
-            )
-        case "setDisabled":
-            self = .setDisabled(
-                id: try id(),
-                disabled: try c.decode(Bool.self, forKey: .disabled)
-            )
-        case "setAgent":
-            self = .setAgent(
-                id: try id(),
-                agent: try c.decodeIfPresent(String.self, forKey: .agent)
-            )
-        case "removeItem":
-            self = .removeItem(id: try id())
-        case "sendPrompt":
-            self = .sendPrompt(id: try id(), text: try c.decode(String.self, forKey: .text))
+        case "refreshAll": self = .refreshAll
+        case "refreshItem": self = .refreshItem(id: try id())
+        case "markAuthorUpdateSeen": self = .markAuthorUpdateSeen(id: try id())
+        case "markReviewerUpdateSeen": self = .markReviewerUpdateSeen(id: try id())
+        case "clearWaiting": self = .clearWaiting(id: try id())
+        case "setPane": self = .setPane(id: try id(), pane: try string(.pane))
+        case "startSession": self = .startSession(id: try id(), forceFresh: try flag(.forceFresh))
+        case "clearSession": self = .clearSession(id: try id())
+        case "clearAgentLimit": self = .clearAgentLimit(id: try id())
+        case "handOver": self = .handOver(id: try id())
+        case "addPR": self = .addPR(url: try string(.url))
+        case "addIssue": self = .addIssue(url: try string(.url))
+        case "setIssueStatus": self = .setIssueStatus(id: try id(), status: try optional(.status))
+        case "setLabel": self = .setLabel(id: try id(), label: try optional(.label))
+        case "setDisabled": self = .setDisabled(id: try id(), disabled: try bool(.disabled))
+        case "setAgent": self = .setAgent(id: try id(), agent: try optional(.agent))
+        case "removeItem": self = .removeItem(id: try id(), force: try flag(.force))
+        case "sendPrompt": self = .sendPrompt(id: try id(), text: try string(.text))
+        case "rebase": self = .rebase(id: try id())
+        case "continueRebase": self = .continueRebase(id: try id())
+        case "abortRebase": self = .abortRebase(id: try id())
+        case "push": self = .push(id: try id())
+        case "discardLocalChanges": self = .discardLocalChanges(id: try id())
+        case "createTask": self = .createTask(repo: try string(.repo), branch: try string(.branch))
+        case "registerClone": self = .registerClone(path: try string(.path))
+        case "removeRepo": self = .removeRepo(repo: try string(.repo))
+        case "pruneWorktrees": self = .pruneWorktrees
+        case "runStep": self = .runStep(id: try id())
+        case "setAuto": self = .setAuto(enabled: try bool(.enabled))
+        case "startCoordinator": self = .startCoordinator
+        case "stopCoordinator": self = .stopCoordinator
+        case "setSort": self = .setSort(sort: try string(.sort))
+        case "setHideParked": self = .setHideParked(enabled: try bool(.enabled))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -95,64 +112,80 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+
+        func type(_ name: String) throws { try c.encode(name, forKey: .type) }
+        func item(_ name: String, _ id: String) throws {
+            try type(name)
+            try c.encode(id, forKey: .id)
+        }
+
         switch self {
-        case .refreshAll:
-            try c.encode("refreshAll", forKey: .type)
-        case .refreshItem(let id):
-            try c.encode("refreshItem", forKey: .type)
-            try c.encode(id, forKey: .id)
-        case .markAuthorUpdateSeen(let id):
-            try c.encode("markAuthorUpdateSeen", forKey: .type)
-            try c.encode(id, forKey: .id)
-        case .clearWaiting(let id):
-            try c.encode("clearWaiting", forKey: .type)
-            try c.encode(id, forKey: .id)
+        case .refreshAll: try type("refreshAll")
+        case .refreshItem(let id): try item("refreshItem", id)
+        case .markAuthorUpdateSeen(let id): try item("markAuthorUpdateSeen", id)
+        case .markReviewerUpdateSeen(let id): try item("markReviewerUpdateSeen", id)
+        case .clearWaiting(let id): try item("clearWaiting", id)
         case .setPane(let id, let pane):
-            try c.encode("setPane", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("setPane", id)
             try c.encode(pane, forKey: .pane)
         case .startSession(let id, let forceFresh):
-            try c.encode("startSession", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("startSession", id)
             try c.encode(forceFresh, forKey: .forceFresh)
-        case .clearSession(let id):
-            try c.encode("clearSession", forKey: .type)
-            try c.encode(id, forKey: .id)
-        case .clearAgentLimit(let id):
-            try c.encode("clearAgentLimit", forKey: .type)
-            try c.encode(id, forKey: .id)
-        case .handOver(let id):
-            try c.encode("handOver", forKey: .type)
-            try c.encode(id, forKey: .id)
+        case .clearSession(let id): try item("clearSession", id)
+        case .clearAgentLimit(let id): try item("clearAgentLimit", id)
+        case .handOver(let id): try item("handOver", id)
         case .addPR(let url):
-            try c.encode("addPR", forKey: .type)
+            try type("addPR")
             try c.encode(url, forKey: .url)
         case .addIssue(let url):
-            try c.encode("addIssue", forKey: .type)
+            try type("addIssue")
             try c.encode(url, forKey: .url)
         case .setIssueStatus(let id, let status):
-            try c.encode("setIssueStatus", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("setIssueStatus", id)
             try c.encodeIfPresent(status, forKey: .status)
         case .setLabel(let id, let label):
-            try c.encode("setLabel", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("setLabel", id)
             try c.encodeIfPresent(label, forKey: .label)
         case .setDisabled(let id, let disabled):
-            try c.encode("setDisabled", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("setDisabled", id)
             try c.encode(disabled, forKey: .disabled)
         case .setAgent(let id, let agent):
-            try c.encode("setAgent", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("setAgent", id)
             try c.encodeIfPresent(agent, forKey: .agent)
-        case .removeItem(let id):
-            try c.encode("removeItem", forKey: .type)
-            try c.encode(id, forKey: .id)
+        case .removeItem(let id, let force):
+            try item("removeItem", id)
+            try c.encode(force, forKey: .force)
         case .sendPrompt(let id, let text):
-            try c.encode("sendPrompt", forKey: .type)
-            try c.encode(id, forKey: .id)
+            try item("sendPrompt", id)
             try c.encode(text, forKey: .text)
+        case .rebase(let id): try item("rebase", id)
+        case .continueRebase(let id): try item("continueRebase", id)
+        case .abortRebase(let id): try item("abortRebase", id)
+        case .push(let id): try item("push", id)
+        case .discardLocalChanges(let id): try item("discardLocalChanges", id)
+        case .createTask(let repo, let branch):
+            try type("createTask")
+            try c.encode(repo, forKey: .repo)
+            try c.encode(branch, forKey: .branch)
+        case .registerClone(let path):
+            try type("registerClone")
+            try c.encode(path, forKey: .path)
+        case .removeRepo(let repo):
+            try type("removeRepo")
+            try c.encode(repo, forKey: .repo)
+        case .pruneWorktrees: try type("pruneWorktrees")
+        case .runStep(let id): try item("runStep", id)
+        case .setAuto(let enabled):
+            try type("setAuto")
+            try c.encode(enabled, forKey: .enabled)
+        case .startCoordinator: try type("startCoordinator")
+        case .stopCoordinator: try type("stopCoordinator")
+        case .setSort(let sort):
+            try type("setSort")
+            try c.encode(sort, forKey: .sort)
+        case .setHideParked(let enabled):
+            try type("setHideParked")
+            try c.encode(enabled, forKey: .enabled)
         }
     }
 }
