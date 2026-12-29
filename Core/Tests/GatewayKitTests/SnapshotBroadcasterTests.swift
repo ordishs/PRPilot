@@ -62,6 +62,38 @@ private func withTimeout<T: Sendable>(
     await broadcaster.shutdown()
 }
 
+@Test func aWorkspaceChangeProducesAnEvent() async throws {
+    let backend = await FakeGatewayBackend()
+    let broadcaster = SnapshotBroadcaster(backend: backend, interval: .milliseconds(20))
+
+    let stream = await broadcaster.subscribe()
+    let iterator = UncheckedBox(stream.makeAsyncIterator())
+    _ = await iterator.next()
+
+    await MainActor.run { backend.workspace.coordinatorRunning = true }
+
+    let second = try await withTimeout(milliseconds: 3000) { await iterator.next() }
+    #expect(second??.workspace.coordinatorRunning == true)
+
+    await broadcaster.shutdown()
+}
+
+@Test func anAccessSwitchChangeProducesAnEvent() async throws {
+    let backend = await FakeGatewayBackend()
+    let broadcaster = SnapshotBroadcaster(backend: backend, interval: .milliseconds(20))
+
+    let stream = await broadcaster.subscribe()
+    let iterator = UncheckedBox(stream.makeAsyncIterator())
+    _ = await iterator.next()
+
+    await MainActor.run { backend.access.allowControl = true }
+
+    let second = try await withTimeout(milliseconds: 3000) { await iterator.next() }
+    #expect(second??.access.allowControl == true)
+
+    await broadcaster.shutdown()
+}
+
 @Test func aPokeDeliversTheChangeWithoutWaitingOutTheInterval() async throws {
     let backend = await FakeGatewayBackend()
     let broadcaster = SnapshotBroadcaster(backend: backend, interval: .seconds(3600))

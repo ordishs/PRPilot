@@ -10,7 +10,7 @@ public actor SnapshotBroadcaster {
     private let backend: any GatewayBackend
     private let interval: Duration
     private var continuations: [UUID: AsyncStream<GatewaySnapshot>.Continuation] = [:]
-    private var lastHash: Int?
+    private var lastSent: GatewaySnapshot?
     private var pollTask: Task<Void, Never>?
 
     public init(backend: any GatewayBackend, interval: Duration = .seconds(1)) {
@@ -31,7 +31,7 @@ public actor SnapshotBroadcaster {
         }
 
         let current = await MainActor.run { backend.snapshot() }
-        lastHash = fingerprint(of: current)
+        lastSent = fingerprint(of: current)
         continuation.yield(current)
 
         startPollingIfNeeded()
@@ -51,7 +51,7 @@ public actor SnapshotBroadcaster {
             continuation.finish()
         }
         continuations.removeAll()
-        lastHash = nil
+        lastSent = nil
     }
 
     private func unsubscribe(_ id: UUID) {
@@ -59,7 +59,7 @@ public actor SnapshotBroadcaster {
         if continuations.isEmpty {
             pollTask?.cancel()
             pollTask = nil
-            lastHash = nil
+            lastSent = nil
         }
     }
 
@@ -78,36 +78,20 @@ public actor SnapshotBroadcaster {
         guard !continuations.isEmpty else { return }
 
         let snapshot = await MainActor.run { backend.snapshot() }
-        let hash = fingerprint(of: snapshot)
-        guard hash != lastHash else { return }
+        let current = fingerprint(of: snapshot)
+        guard current != lastSent else { return }
 
-        lastHash = hash
+        lastSent = current
         for continuation in continuations.values {
             continuation.yield(snapshot)
         }
     }
 
-    /// `generatedAt` changes on every read, so hashing the whole snapshot would report a
-    /// change every tick. The fingerprint covers everything the client renders and nothing
-    /// that is merely a timestamp of the read itself.
-    private func fingerprint(of snapshot: GatewaySnapshot) -> Int {
-        var hasher = Hasher()
-        hasher.combine(snapshot.login)
-        hasher.combine(snapshot.appVersion)
-        hasher.combine(snapshot.warnings)
-        hasher.combine(snapshot.listing.sort)
-        hasher.combine(snapshot.listing.hideParked)
-        hasher.combine(snapshot.listing.signalFilters)
-        hasher.combine(snapshot.listing.resourceFilters)
-        hasher.combine(snapshot.listing.sorts)
-
-        for section in snapshot.sections {
-            hasher.combine(section.kind)
-            for item in section.items {
-                hasher.combine(item)
-            }
-        }
-
-        return hasher.finalize()
+    /// `generatedAt` changes on every read, so comparing it would report a change every tick.
+    /// Everything else is compared, so a new snapshot field cannot be left out by mistake.
+    private func fingerprint(of snapshot: GatewaySnapshot) -> GatewaySnapshot {
+        var fingerprint = snapshot
+        fingerprint.generatedAt = .distantPast
+        return fingerprint
     }
 }
