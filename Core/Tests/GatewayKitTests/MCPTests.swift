@@ -154,7 +154,7 @@ private func call(_ backend: FakeGatewayBackend, _ tool: String, _ arguments: St
 }
 
 @Test func everyCommandToolBuildsADecodableCommand() async throws {
-    let arguments = #"{"id":"a#1","url":"https://x","status":"done","label":"l","disabled":true,"agent":"codex","text":"x","repo":"github.com/o/r","branch":"b","path":"/p","enabled":true,"force":true,"fresh":true}"#
+    let arguments = #"{"id":"a#1","url":"https://x","status":"done","label":"l","disabled":true,"agent":"codex","text":"x","repo":"github.com/o/r","branch":"b","path":"/p","enabled":true,"force":true,"fresh":true,"question":"q","choices":["y"],"sort":"recent"}"#
 
     for tool in MCPServer.commandTools {
         let backend = await makeBackend()

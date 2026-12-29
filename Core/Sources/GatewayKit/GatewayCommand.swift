@@ -39,6 +39,11 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
     case stopCoordinator
     case setSort(sort: String)
     case setHideParked(enabled: Bool)
+    case answerQuestion(id: String, question: String, choices: [String])
+    case dismissQuestion(id: String, question: String)
+    case markOpened(id: String)
+    case setSectionCollapsed(section: String, enabled: Bool)
+    case restartSession(id: String)
 
     public var requiresControl: Bool {
         switch self {
@@ -54,7 +59,7 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case type, id, url, pane, status, label, disabled, forceFresh, text, agent
-        case force, repo, branch, path, enabled, sort
+        case force, repo, branch, path, enabled, sort, question, choices, section
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +106,17 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
         case "stopCoordinator": self = .stopCoordinator
         case "setSort": self = .setSort(sort: try string(.sort))
         case "setHideParked": self = .setHideParked(enabled: try bool(.enabled))
+        case "answerQuestion":
+            self = .answerQuestion(
+                id: try id(),
+                question: try string(.question),
+                choices: try c.decode([String].self, forKey: .choices)
+            )
+        case "dismissQuestion": self = .dismissQuestion(id: try id(), question: try string(.question))
+        case "markOpened": self = .markOpened(id: try id())
+        case "setSectionCollapsed":
+            self = .setSectionCollapsed(section: try string(.section), enabled: try bool(.enabled))
+        case "restartSession": self = .restartSession(id: try id())
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -186,6 +202,19 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
         case .setHideParked(let enabled):
             try type("setHideParked")
             try c.encode(enabled, forKey: .enabled)
+        case .answerQuestion(let id, let question, let choices):
+            try item("answerQuestion", id)
+            try c.encode(question, forKey: .question)
+            try c.encode(choices, forKey: .choices)
+        case .dismissQuestion(let id, let question):
+            try item("dismissQuestion", id)
+            try c.encode(question, forKey: .question)
+        case .markOpened(let id): try item("markOpened", id)
+        case .setSectionCollapsed(let section, let enabled):
+            try type("setSectionCollapsed")
+            try c.encode(section, forKey: .section)
+            try c.encode(enabled, forKey: .enabled)
+        case .restartSession(let id): try item("restartSession", id)
         }
     }
 }

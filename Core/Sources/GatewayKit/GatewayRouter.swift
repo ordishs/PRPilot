@@ -208,6 +208,23 @@ public enum GatewayRouter {
             return Response(status: .noContent)
         }
 
+        guarded.get("/settings") { _, _ -> Response in
+            try await requireControl(backend)
+            return json(await backend.settingsDocument())
+        }
+
+        guarded.post("/settings") { request, _ -> Response in
+            try await requireControl(backend)
+            var request = request
+            let body = try await request.collectBody(upTo: 256 * 1024)
+
+            if let refusal = await backend.applySettings(Data(buffer: body)) {
+                throw HTTPError(.badRequest, message: refusal)
+            }
+            broadcaster?.poke()
+            return Response(status: .noContent)
+        }
+
         let mcp = router.group("/mcp").add(middleware: GatewayAuthMiddleware(verifier: verifier))
 
         mcp.post { request, _ -> Response in
@@ -273,6 +290,13 @@ public enum GatewayRouter {
         }
     }
 
+    private static func isPrompt(_ command: GatewayCommand) -> Bool {
+        switch command {
+        case .sendPrompt, .answerQuestion: return true
+        default: return false
+        }
+    }
+
     @MainActor
     static func webRefusal(_ command: GatewayCommand, backend: any GatewayBackend) -> GatewayCommandResult? {
         let snapshot = backend.snapshot()
@@ -280,7 +304,7 @@ public enum GatewayRouter {
 
         if command.requiresControl, !snapshot.access.allowControl {
             message = "Remote control is off. Turn it on at the Mac, in Settings, Remote."
-        } else if case .sendPrompt = command, !snapshot.access.allowPrompts {
+        } else if isPrompt(command), !snapshot.access.allowPrompts {
             message = "Prompting from the phone is off. Turn it on at the Mac, in Settings, Remote."
         } else {
             return nil

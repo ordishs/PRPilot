@@ -15,6 +15,16 @@ final class FakeGatewayBackend: GatewayBackend {
     private(set) var threadRequests: [String] = []
     private(set) var transcriptRequests: [(id: String, limit: Int)] = []
 
+    private(set) var settingsPatches: [String] = []
+
+    func settingsDocument() -> Data { Data(#"{"settings":{}}"#.utf8) }
+
+    func applySettings(_ patch: Data) async -> String? {
+        let text = String(decoding: patch, as: UTF8.self)
+        settingsPatches.append(text)
+        return text.contains("refuse") ? "refused" : nil
+    }
+
     var terminalChunks: [String: [Data]] = [:]
     private(set) var terminalInputs: [(id: String, data: Data)] = []
     private(set) var terminalResizes: [(id: String, columns: Int, rows: Int)] = []

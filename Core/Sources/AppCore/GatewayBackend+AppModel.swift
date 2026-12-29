@@ -64,6 +64,38 @@ extension AppModel: GatewayBackend {
         let errorBefore = errorMessage
 
         switch command {
+        case .answerQuestion(let id, let question, let choices):
+            guard let asked = unansweredQuestions[id]?.first(where: { $0.question == question }),
+                  claudeSessions[id] != nil, !choices.isEmpty
+            else { return rejection("That question is no longer waiting for an answer.") }
+            answerUnansweredQuestion(asked, choices: choices, for: id)
+
+        case .dismissQuestion(let id, let question):
+            guard let asked = unansweredQuestions[id]?.first(where: { $0.question == question }) else {
+                return rejection("That question is no longer waiting for an answer.")
+            }
+            removeUnansweredQuestion(asked, for: id)
+
+        case .markOpened(let id):
+            guard reviews.contains(where: { $0.id == id }) else { return rejection("No such item.") }
+            await markReviewOpened(id)
+
+        case .setSectionCollapsed(let section, let collapsed):
+            guard let kind = GatewaySectionKind(rawValue: section) else {
+                return rejection("No such section.")
+            }
+            var updated = settings
+            switch kind {
+            case .myWork: updated.myWorkCollapsed = collapsed
+            case .reviewRequests: updated.reviewsCollapsed = collapsed
+            case .issues: updated.issuesCollapsed = collapsed
+            }
+            await updateSettings(updated)
+
+        case .restartSession(let id):
+            guard let session = claudeSessions[id] else { return rejection("No agent session is running.") }
+            session.restart()
+
         case .refreshAll:
             await refreshAllNow()
 
@@ -376,8 +408,131 @@ extension AppModel: GatewayBackend {
             coordinatorError: coordinatorError,
             repos: registeredRepos.map {
                 GatewayRepo(identity: $0.remoteIdentity, path: $0.localClonePath, defaultBase: $0.defaultBase)
-            }
+            },
+            recents: recentItems.map { GatewayRecent(id: $0.id, at: $0.visitedAt) },
+            boardColumns: BoardColumn.allCases.map {
+                GatewayOption(key: $0.rawValue, label: $0.title, help: $0.help)
+            },
+            collapsed: GatewaySectionKind.allCases.filter { isCollapsed($0) }.map(\.rawValue),
+            appearance: settings.appearance.rawValue
         )
+    }
+
+    private func isCollapsed(_ section: GatewaySectionKind) -> Bool {
+        switch section {
+        case .myWork: return settings.myWorkCollapsed
+        case .reviewRequests: return settings.reviewsCollapsed
+        case .issues: return settings.issuesCollapsed
+        }
+    }
+
+    /// The badges of a board card, as `BoardCard` in `App/BoardView.swift` draws them.
+    private func gatewayBoardCard(for work: WorkItem) -> GatewayBoardCard {
+        let input = boardInput(for: work)
+        var badges: [GatewayBadge] = []
+
+        if input.facts.needsInput {
+            badges.append(GatewayBadge(text: "Input", tone: .orange, help: "The agent stopped and asked you a question"))
+        }
+        if input.facts.awaitsMyResponse {
+            badges.append(GatewayBadge(text: "Agent", tone: .yellow, help: "The agent finished a turn that you have not answered"))
+        }
+        if let update = unseenReviewerUpdate(work) {
+            badges.append(GatewayProjection.reviewerBadge(update))
+        }
+        if input.facts.hasAuthorUpdate {
+            badges.append(GatewayBadge(text: "Author", tone: .teal, help: "The author pushed or replied since your last review"))
+        }
+        if work.prState == .draft {
+            badges.append(GatewayBadge(text: "Draft", tone: .grey, help: "The PR is still a draft"))
+        }
+        if let status = input.prStatus {
+            badges.append(contentsOf: ciBadges(status))
+            if status.mergeState == .conflict {
+                badges.append(GatewayBadge(text: "Conflict", tone: .red, help: "The merge has conflicts"))
+            }
+            if status.isBehind {
+                badges.append(GatewayBadge(text: "Rebase", tone: .orange, help: "The branch is behind its base"))
+            }
+            if status.readiness == .changesRequested {
+                badges.append(GatewayProjection.changeRequestBadge(
+                    status.changeRequests,
+                    isOnMyPR: work.category(myLogin: currentLogin) != .reviewRequest
+                ))
+            }
+            if status.approvalCount > 0 {
+                badges.append(GatewayBadge(text: "\(status.approvalCount) ✓", tone: .green, help: "Approvals on this PR"))
+            }
+            if status.isReadyToMerge(prState: work.prState) {
+                badges.append(GatewayBadge(text: "Ready", tone: .green, help: "Nothing but a click stands between this PR and a merge"))
+            }
+        }
+
+        return GatewayBoardCard(
+            column: boardColumn(for: input).rawValue,
+            badges: badges,
+            closingIssue: work.closingIssueNumber
+        )
+    }
+
+    private static let remoteSettings: Set<String> = [
+        "reviewRequestQueries", "myPRQueries", "issueQueries",
+        "reviewRequestsEnabled", "myPRsEnabled", "issuesEnabled",
+        "pollIntervalSeconds", "autoLoad", "maxLiveAgentSessions", "maxLiveWebViews",
+        "idleSessionProtectionMinutes", "ghPath", "gitPath", "claudePath", "claudeLaunchArgs",
+        "claudeEnv", "defaultAgent", "piPath", "piLaunchArgs", "piEnv", "codexPath",
+        "codexLaunchArgs", "codexEnv", "agentFailover", "failoverAgent", "usageWarningPercent",
+        "notificationsEnabled", "reviewPromptTemplate", "issuePromptTemplate",
+        "piReviewPromptTemplate", "piIssuePromptTemplate", "codexReviewPromptTemplate",
+        "codexIssuePromptTemplate", "appearance", "coordinatorAuto", "ciFixPromptTemplate",
+        "changesFixPromptTemplate", "conflictFixPromptTemplate", "coordinatorPromptTemplate",
+    ]
+
+    public func settingsDocument() -> Data {
+        let encoder = JSONEncoder()
+        guard let data = try? encoder.encode(settings),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let defaults = try? JSONSerialization.jsonObject(with: encoder.encode(Settings.default))
+        else { return Data("{}".utf8) }
+
+        let document: [String: Any] = [
+            "settings": object,
+            "defaults": defaults,
+            "orphanedWorktrees": orphanedWorktreePaths().count,
+        ]
+        return (try? JSONSerialization.data(withJSONObject: document)) ?? Data("{}".utf8)
+    }
+
+    public func applySettings(_ patch: Data) async -> String? {
+        guard let changes = try? JSONSerialization.jsonObject(with: patch) as? [String: Any] else {
+            return "Expected an object of setting names and values."
+        }
+
+        let refused = changes.keys.filter { !Self.remoteSettings.contains($0) }.sorted()
+        if !refused.isEmpty {
+            return "Only the Mac can change: \(refused.joined(separator: ", "))."
+        }
+
+        let updated: Settings
+        do {
+            let current = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
+            var merged = current as? [String: Any] ?? [:]
+            for (key, value) in changes {
+                merged[key] = value is NSNull ? nil : value
+            }
+            updated = try JSONDecoder().decode(
+                Settings.self,
+                from: JSONSerialization.data(withJSONObject: merged)
+            )
+        } catch {
+            return "That value does not fit the setting."
+        }
+
+        let errorBefore = errorMessage
+        await updateSettings(updated)
+        if errorMessage != errorBefore { return errorMessage }
+
+        return nil
     }
 
     private func terminalSession(_ id: String) -> AgentSession? {
@@ -444,7 +599,20 @@ extension AppModel {
             worktreePath: work.worktreePath,
             canRebase: canRebase(work),
             canPush: pushability[work.id]?.canPush ?? false,
-            canClearReviewerBadge: work.prRef != nil && hasUnseenReviewerUpdate(work)
+            canClearReviewerBadge: work.prRef != nil && hasUnseenReviewerUpdate(work),
+            wantsAttention: sidebarFacts(for: work).wantsAttention,
+            questions: (unansweredQuestions[work.id] ?? []).map { asked in
+                GatewayQuestion(
+                    question: asked.question,
+                    header: asked.header,
+                    multiSelect: asked.multiSelect,
+                    options: asked.options.map { GatewayQuestionOption(label: $0.label, detail: $0.detail) }
+                )
+            },
+            prepLog: (claudePrepLog[work.id] ?? []).suffix(50).map {
+                GatewayPrepEntry(at: $0.date, message: $0.message)
+            },
+            board: gatewayBoardCard(for: work)
         )
     }
 
@@ -515,7 +683,7 @@ extension AppModel {
         } else {
             switch work.sidebarStatus(myLogin: currentLogin) {
             case .merged:
-                badges.append(GatewayBadge(text: "Merged", tone: .blue, help: "The PR is merged"))
+                badges.append(GatewayBadge(text: "Merged", tone: .purple, help: "The PR is merged"))
             case .closed:
                 badges.append(GatewayBadge(text: "Closed", tone: .red, help: "The PR is closed without merging"))
             case .approved:
@@ -534,7 +702,7 @@ extension AppModel {
                 badges.append(
                     GatewayBadge(
                         text: "Agent",
-                        tone: .orange,
+                        tone: .yellow,
                         help: "\(agent) finished a turn that you have not answered."
                     )
                 )
@@ -570,7 +738,10 @@ extension AppModel {
                 )
             }
             if status.readiness == .changesRequested {
-                badges.append(GatewayBadge(text: "changes", tone: .red, help: "A reviewer requested changes"))
+                badges.append(GatewayProjection.changeRequestBadge(
+                    status.changeRequests,
+                    isOnMyPR: work.category(myLogin: currentLogin) != .reviewRequest
+                ))
             }
             if status.unresolvedThreads > 0,
                [.myPR, .task].contains(work.category(myLogin: currentLogin)) {
@@ -592,11 +763,14 @@ extension AppModel {
                     )
                 )
             }
+            if let update = unseenReviewerUpdate(work) {
+                badges.append(GatewayProjection.reviewerBadge(update))
+            }
             if hasUnseenAuthorUpdate(work) {
                 badges.append(
                     GatewayBadge(
                         text: "Author",
-                        tone: .blue,
+                        tone: .teal,
                         help: "\(work.author ?? "The author") pushed or replied since your last review."
                     )
                 )
@@ -604,14 +778,14 @@ extension AppModel {
         }
 
         if let message = work.agentLimitMessage {
-            badges.append(GatewayBadge(text: "Limit", tone: .red, help: "\(agent) stopped: \(message)."))
+            badges.append(GatewayBadge(text: "Limit", tone: .pink, help: "\(agent) stopped: \(message)."))
         }
 
         if let usage = usageToShow(for: work), usage.hasReached(settings.usageWarningPercent) {
             badges.append(
                 GatewayBadge(
                     text: "\(usage.displayPercent)%",
-                    tone: usage.displayPercent >= 99 ? .red : .orange,
+                    tone: usage.displayPercent >= 99 ? .pink : .orange,
                     help: gatewayUsageHelp(usage, for: work)
                 )
             )
@@ -621,7 +795,7 @@ extension AppModel {
             badges.append(
                 GatewayBadge(
                     text: "Dirty",
-                    tone: .grey,
+                    tone: .brown,
                     help: "\(changes) local change\(changes == 1 ? "" : "s") in this review worktree, "
                         + "so it was not refreshed to the PR head."
                 )
@@ -706,15 +880,13 @@ extension AppModel {
         return parts.joined(separator: ". ") + "."
     }
 
-    /// The Mac uses six colours here. The wire format has five tones, so teal and purple
-    /// fold into blue. Nothing depends on telling those two apart.
     private func issueStatusTone(_ displayName: String) -> GatewayBadgeTone {
         switch displayName {
         case IssueWorkStatus.new.displayName: return .orange
         case IssueWorkStatus.inReview.displayName: return .blue
-        case IssueWorkStatus.reviewed.displayName: return .blue
+        case IssueWorkStatus.reviewed.displayName: return .teal
         case IssueWorkStatus.onHold.displayName: return .grey
-        case IssueWorkStatus.done.displayName: return .blue
+        case IssueWorkStatus.done.displayName: return .purple
         case IssueWorkStatus.closed.displayName: return .red
         default: return .grey
         }

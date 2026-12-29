@@ -5537,7 +5537,7 @@ private func gatewayModel(_ store: ReviewStore) -> AppModel {
 
     #expect(projected.attentionReason == "Agent hit its usage limit")
     #expect(projected.primaryCommand == .clearAgentLimit(id: sampleReviewID))
-    #expect(projected.badges.contains { $0.text == "Limit" && $0.tone == .red })
+    #expect(projected.badges.contains { $0.text == "Limit" && $0.tone == .pink })
 }
 
 @Test @MainActor func aCommandForAnUnknownItemIsRejectedRatherThanIgnored() async throws {
@@ -7045,4 +7045,188 @@ private func temporaryWorktree() throws -> String {
     #expect(detail?.worktreePath == "/tmp/wt")
     #expect(detail?.canRebase == true)
     #expect(detail?.canPush == false)
+}
+
+// MARK: - Web parity
+
+private let parityID = "BBBBBBBB-0000-0000-0000-000000000001"
+
+private func parityItem(state: PRState = .open) -> WorkItem {
+    WorkItem(
+        id: parityID,
+        title: "parity",
+        repoKey: "github.com/o/r",
+        baseBranch: "main",
+        headBranch: "fix/x",
+        prRef: PRRef(
+            owner: "o", repo: "r", number: 1,
+            url: URL(string: "https://github.com/o/r/pull/1")!,
+            authorLogin: "someone"
+        ),
+        prState: state,
+        origin: .added,
+        addedAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )
+}
+
+@MainActor
+private func parityModel(_ seed: [WorkItem]) async throws -> AppModel {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("parity-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("store.json")
+    let store = try ReviewStore(fileURL: url)
+    var settings = Settings.default
+    settings.reviewRequestsEnabled = false
+    settings.myPRsEnabled = false
+    settings.issuesEnabled = false
+    try await store.updateSettings(settings)
+    for entry in seed { try await store.upsertItem(entry) }
+    let model = AppModel(
+        store: store,
+        client: stubClient(),
+        diffLoader: StubDiffLoader(),
+        worktreeProvider: StubWorktreeProvider(),
+        cloneRegistrar: StubRegistrar(),
+        worktreeOps: StubWorktreeOps(),
+        claudePath: "/usr/bin/true",
+        notificationPoster: StubNotificationPoster()
+    )
+    await model.load()
+    return model
+}
+
+@MainActor
+private func projected(_ model: AppModel) throws -> GatewayItem {
+    try #require(model.snapshot().sections.flatMap(\.items).first)
+}
+
+@Test @MainActor func badgesCarryTheMacColours() async throws {
+    var limited = parityItem(state: .merged)
+    limited.agentLimitMessage = "limit"
+    let badges = try projected(try await parityModel([limited])).badges
+
+    #expect(badges.first { $0.text == "Merged" }?.tone == .purple)
+    #expect(badges.first { $0.text == "Limit" }?.tone == .pink)
+}
+
+@Test func anOutdatedChangeRequestOnMyPullRequestReadsReReview() {
+    let outdated = ChangeRequestTally(current: 0, outdated: 1)
+
+    #expect(GatewayProjection.changeRequestBadge(outdated, isOnMyPR: true).text == "Re-review")
+    #expect(GatewayProjection.changeRequestBadge(outdated, isOnMyPR: false).text == "changes")
+}
+
+@Test func aReviewerUpdateNamesWhatTheReviewerDid() {
+    let asked = GatewayProjection.reviewerBadge(ReviewerUpdate(at: Date(), requestedChanges: true))
+    let replied = GatewayProjection.reviewerBadge(ReviewerUpdate(at: Date(), requestedChanges: false))
+
+    #expect(asked.text == "Changes asked")
+    #expect(asked.tone == .red)
+    #expect(replied.text == "Reply")
+    #expect(replied.tone == .blue)
+}
+
+@Test @MainActor func everyItemCarriesItsBoardColumnAndTheBoardHasEveryColumn() async throws {
+    let subject = try await parityModel([parityItem()])
+    let work = try #require(subject.reviews.first)
+
+    let card = try #require(try projected(subject).detail.board)
+
+    #expect(card.column == boardColumn(for: subject.boardInput(for: work)).rawValue)
+    #expect(subject.snapshot().workspace.boardColumns.map(\.key) == BoardColumn.allCases.map(\.rawValue))
+}
+
+@Test @MainActor func openingAnItemRemotelyAddsItToTheRecentTrail() async throws {
+    let subject = try await parityModel([parityItem()])
+
+    let result = await subject.perform(.markOpened(id: parityID))
+
+    #expect(result.status == .accepted)
+    #expect(result.snapshot.workspace.recents.map(\.id) == [parityID])
+}
+
+@Test @MainActor func collapsingASectionIsKeptInTheMacSettings() async throws {
+    let subject = try await parityModel([])
+
+    let result = await subject.perform(.setSectionCollapsed(section: "issues", enabled: true))
+
+    #expect(result.status == .accepted)
+    #expect(subject.settings.issuesCollapsed)
+    #expect(result.snapshot.workspace.collapsed == ["issues"])
+    #expect(await subject.perform(.setSectionCollapsed(section: "nope", enabled: true)).status == .rejected)
+}
+
+@Test @MainActor func anInterruptedQuestionCanBeSeenAndDismissedRemotely() async throws {
+    let subject = try await parityModel([parityItem()])
+    let work = try #require(subject.reviews.first)
+    await subject.ensureAgentSession(for: work)
+    let question = AskedQuestion(
+        question: "How to post?", header: "Post", multiSelect: false,
+        options: [.init(label: "Skip", detail: "Do nothing")]
+    )
+    subject.handleTranscriptEvent(reviewID: parityID, at: Date(), snippet: nil, interruptedQuestions: [question])
+
+    let shown = try projected(subject).detail.questions
+    let result = await subject.perform(.dismissQuestion(id: parityID, question: "How to post?"))
+
+    #expect(shown.map(\.question) == ["How to post?"])
+    #expect(shown.first?.options.map(\.label) == ["Skip"])
+    #expect(result.status == .accepted)
+    #expect(try projected(subject).detail.questions.isEmpty)
+}
+
+@Test @MainActor func answeringAQuestionThatIsNotThereIsRefused() async throws {
+    let subject = try await parityModel([parityItem()])
+
+    let result = await subject.perform(.answerQuestion(id: parityID, question: "none", choices: ["a"]))
+
+    #expect(result.status == .rejected)
+}
+
+@Test @MainActor func settingsCanBeReadAndChanged() async throws {
+    let subject = try await parityModel([])
+
+    let message = await subject.applySettings(
+        Data(#"{"pollIntervalSeconds":300,"appearance":"dark","ghPath":"/opt/gh"}"#.utf8)
+    )
+    let cleared = await subject.applySettings(Data(#"{"ghPath":null}"#.utf8))
+    let document = try #require(
+        try JSONSerialization.jsonObject(with: subject.settingsDocument()) as? [String: Any]
+    )
+    let settings = try #require(document["settings"] as? [String: Any])
+
+    #expect(message == nil)
+    #expect(cleared == nil)
+    #expect(subject.settings.pollIntervalSeconds == 300)
+    #expect(subject.settings.appearance == .dark)
+    #expect(subject.settings.ghPath == nil)
+    #expect(settings["pollIntervalSeconds"] as? Int == 300)
+    #expect(document["orphanedWorktrees"] as? Int != nil)
+}
+
+@Test @MainActor func theAccessSwitchesCannotBeChangedFromOutsideTheMac() async throws {
+    let subject = try await parityModel([])
+
+    for patch in [
+        #"{"gatewayAllowControl":true}"#,
+        #"{"gatewayMCPEnabled":true}"#,
+        #"{"gatewayEnabled":true}"#,
+        #"{"gatewayPort":1}"#,
+        #"{"managedRoot":"/tmp/elsewhere"}"#,
+        #"{"pollIntervalSeconds":60,"gatewayAllowPrompts":true}"#,
+    ] {
+        #expect(await subject.applySettings(Data(patch.utf8)) != nil, "\(patch)")
+    }
+
+    #expect(!subject.settings.gatewayAllowControl)
+    #expect(!subject.settings.gatewayMCPEnabled)
+    #expect(subject.settings.pollIntervalSeconds == Settings.default.pollIntervalSeconds)
+}
+
+@Test @MainActor func aSettingOfTheWrongTypeChangesNothing() async throws {
+    let subject = try await parityModel([])
+
+    #expect(await subject.applySettings(Data(#"{"pollIntervalSeconds":"soon"}"#.utf8)) != nil)
+    #expect(await subject.applySettings(Data("[]".utf8)) != nil)
+    #expect(subject.settings.pollIntervalSeconds == Settings.default.pollIntervalSeconds)
 }

@@ -31,6 +31,10 @@ enum MCPServer {
         Parameter(name: name, type: "boolean", help: help, required: required, key: key)
     }
 
+    private static func list(_ name: String, _ help: String) -> Parameter {
+        Parameter(name: name, type: "array", help: help, required: true)
+    }
+
     private static let id = text("id", "Item id, from list_items")
 
     private static func onItem(_ name: String, _ command: String, _ help: String) -> CommandTool {
@@ -84,6 +88,16 @@ enum MCPServer {
         CommandTool(name: "register_clone", command: "registerClone", help: "Register a local clone on the Mac.", parameters: [text("path", "Absolute path of the clone")]),
         CommandTool(name: "remove_repo", command: "removeRepo", help: "Remove a registered clone. Its files stay.", parameters: [text("repo", "Repository identity")]),
         bare("prune_worktrees", "pruneWorktrees", "Delete managed worktrees that no item uses."),
+        CommandTool(
+            name: "answer_question", command: "answerQuestion",
+            help: "Answer a question the agent asked before it stopped. get_item lists them.",
+            parameters: [id, text("question", "The question, word for word"), list("choices", "Option labels")]
+        ),
+        CommandTool(name: "dismiss_question", command: "dismissQuestion", help: "Drop a question without an answer.", parameters: [id, text("question", "The question, word for word")]),
+        onItem("restart_session", "restartSession", "Restart the agent process of an item."),
+        onItem("mark_opened", "markOpened", "Record that the user looked at an item."),
+        CommandTool(name: "set_sort", command: "setSort", help: "Set the sidebar order.", parameters: [text("sort", "recent, byStatus, byAuthor or byNumber")]),
+        CommandTool(name: "set_hide_parked", command: "setHideParked", help: "Hide or show parked pull requests.", parameters: [flag("enabled", "True to hide")]),
     ]
 
     private struct ReadTool {
@@ -103,7 +117,14 @@ enum MCPServer {
         ReadTool(name: "get_github_thread", help: "Get the description and discussion of an item from GitHub.", parameters: [id]),
         ReadTool(name: "get_next_up", help: "Get the ranked list of items that need action, and the AUTO log.", parameters: []),
         ReadTool(name: "list_repos", help: "List the registered repositories.", parameters: []),
+        ReadTool(name: "get_settings", help: "Get every setting.", parameters: []),
     ]
+
+    private static let updateSettings = ReadTool(
+        name: "update_settings",
+        help: "Change settings. Takes an object of the keys that get_settings returns. The Mac's remote access switches cannot be changed.",
+        parameters: [Parameter(name: "changes", type: "object", help: "Keys and their new values", required: true)]
+    )
 
     private struct RPCError: Error {
         var code: Int
@@ -159,11 +180,16 @@ enum MCPServer {
     private static func toolList() -> [[String: Any]] {
         let all = readTools.map { ($0.name, $0.help, $0.parameters) }
             + commandTools.map { ($0.name, $0.help, $0.parameters) }
+            + [(updateSettings.name, updateSettings.help, updateSettings.parameters)]
 
         return all.map { name, help, parameters in
             var properties: [String: Any] = [:]
             for parameter in parameters {
-                properties[parameter.name] = ["type": parameter.type, "description": parameter.help]
+                var schema: [String: Any] = ["type": parameter.type, "description": parameter.help]
+                if parameter.type == "array" {
+                    schema["items"] = ["type": "string"]
+                }
+                properties[parameter.name] = schema
             }
             return [
                 "name": name,
@@ -190,11 +216,28 @@ enum MCPServer {
                 try require(tool.parameters, in: arguments)
                 return try await read(name, arguments: arguments, backend: backend)
             }
+            if name == updateSettings.name {
+                try require(updateSettings.parameters, in: arguments)
+                return try await apply(arguments["changes"], backend: backend)
+            }
         } catch let failure as ToolFailure {
             return content(failure.message, isError: true)
         }
 
         throw RPCError(code: -32602, message: "unknown tool: \(name)")
+    }
+
+    @MainActor
+    private static func apply(_ changes: Any?, backend: any GatewayBackend) async throws -> [String: Any] {
+        guard let changes = changes as? [String: Any] else {
+            throw ToolFailure(message: "changes must be an object")
+        }
+        let patch = try JSONSerialization.data(withJSONObject: changes)
+
+        if let refusal = await backend.applySettings(patch) {
+            return content(refusal, isError: true)
+        }
+        return content("done")
     }
 
     private static func require(_ parameters: [Parameter], in arguments: [String: Any]) throws {
@@ -263,6 +306,8 @@ enum MCPServer {
         case "get_github_thread":
             let thread = await backend.githubThread(for: id)
             return content(try encode(thread))
+        case "get_settings":
+            return content(String(decoding: backend.settingsDocument(), as: UTF8.self))
         case "get_next_up":
             return content(try encode(backend.snapshot().workspace))
         default:

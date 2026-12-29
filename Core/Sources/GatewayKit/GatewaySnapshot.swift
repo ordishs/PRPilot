@@ -19,6 +19,11 @@ public enum GatewayBadgeTone: String, Codable, Sendable, Hashable {
     case red
     case blue
     case grey
+    case purple
+    case yellow
+    case teal
+    case brown
+    case pink
 }
 
 public struct GatewayBadge: Codable, Sendable, Hashable {
@@ -69,6 +74,54 @@ public struct GatewayRebase: Codable, Sendable, Hashable {
     }
 }
 
+public struct GatewayQuestionOption: Codable, Sendable, Hashable {
+    public var label: String
+    public var detail: String
+
+    public init(label: String, detail: String) {
+        self.label = label
+        self.detail = detail
+    }
+}
+
+/// A question the agent asked before its process went away.
+public struct GatewayQuestion: Codable, Sendable, Hashable {
+    public var question: String
+    public var header: String
+    public var multiSelect: Bool
+    public var options: [GatewayQuestionOption]
+
+    public init(question: String, header: String, multiSelect: Bool, options: [GatewayQuestionOption]) {
+        self.question = question
+        self.header = header
+        self.multiSelect = multiSelect
+        self.options = options
+    }
+}
+
+public struct GatewayPrepEntry: Codable, Sendable, Hashable {
+    public var at: Date
+    public var message: String
+
+    public init(at: Date, message: String) {
+        self.at = at
+        self.message = message
+    }
+}
+
+/// Where the Mac board puts an item, and the badges its card carries.
+public struct GatewayBoardCard: Codable, Sendable, Hashable {
+    public var column: String
+    public var badges: [GatewayBadge]
+    public var closingIssue: Int?
+
+    public init(column: String, badges: [GatewayBadge], closingIssue: Int? = nil) {
+        self.column = column
+        self.badges = badges
+        self.closingIssue = closingIssue
+    }
+}
+
 public struct GatewayDetail: Codable, Sendable, Hashable {
     public var pane: String
     public var paneState: String
@@ -88,6 +141,10 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
     public var canRebase: Bool
     public var canPush: Bool
     public var canClearReviewerBadge: Bool
+    public var wantsAttention: Bool
+    public var questions: [GatewayQuestion]
+    public var prepLog: [GatewayPrepEntry]
+    public var board: GatewayBoardCard?
 
     public init(
         pane: String = "github",
@@ -106,7 +163,11 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         worktreePath: String? = nil,
         canRebase: Bool = false,
         canPush: Bool = false,
-        canClearReviewerBadge: Bool = false
+        canClearReviewerBadge: Bool = false,
+        wantsAttention: Bool = false,
+        questions: [GatewayQuestion] = [],
+        prepLog: [GatewayPrepEntry] = [],
+        board: GatewayBoardCard? = nil
     ) {
         self.pane = pane
         self.paneState = paneState
@@ -125,6 +186,10 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         self.canRebase = canRebase
         self.canPush = canPush
         self.canClearReviewerBadge = canClearReviewerBadge
+        self.wantsAttention = wantsAttention
+        self.questions = questions
+        self.prepLog = prepLog
+        self.board = board
     }
 
     public static let empty = GatewayDetail()
@@ -382,6 +447,16 @@ public struct GatewayRepo: Codable, Sendable, Equatable {
     }
 }
 
+public struct GatewayRecent: Codable, Sendable, Equatable {
+    public var id: String
+    public var at: Date
+
+    public init(id: String, at: Date) {
+        self.id = id
+        self.at = at
+    }
+}
+
 /// The state that belongs to no single item: the coordinator panel and the registered clones.
 public struct GatewayWorkspace: Codable, Sendable, Equatable {
     public var auto: Bool
@@ -390,6 +465,10 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
     public var coordinatorRunning: Bool
     public var coordinatorError: String?
     public var repos: [GatewayRepo]
+    public var recents: [GatewayRecent]
+    public var boardColumns: [GatewayOption]
+    public var collapsed: [String]
+    public var appearance: String
 
     public init(
         auto: Bool = false,
@@ -397,7 +476,11 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
         autoLog: [GatewayLogEntry] = [],
         coordinatorRunning: Bool = false,
         coordinatorError: String? = nil,
-        repos: [GatewayRepo] = []
+        repos: [GatewayRepo] = [],
+        recents: [GatewayRecent] = [],
+        boardColumns: [GatewayOption] = [],
+        collapsed: [String] = [],
+        appearance: String = "system"
     ) {
         self.auto = auto
         self.nextUp = nextUp
@@ -405,6 +488,10 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
         self.coordinatorRunning = coordinatorRunning
         self.coordinatorError = coordinatorError
         self.repos = repos
+        self.recents = recents
+        self.boardColumns = boardColumns
+        self.collapsed = collapsed
+        self.appearance = appearance
     }
 }
 

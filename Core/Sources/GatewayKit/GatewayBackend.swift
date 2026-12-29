@@ -19,6 +19,10 @@ public protocol GatewayBackend: AnyObject, Sendable {
     func terminalSize(for id: String) -> GatewayTerminalSize?
     func terminalInput(_ data: Data, for id: String) -> Bool
     func terminalResize(columns: Int, rows: Int, for id: String)
+    /// Every setting as JSON, for a remote settings screen.
+    func settingsDocument() -> Data
+    /// Changes the named settings. Returns why not, or nil when they were saved.
+    func applySettings(_ patch: Data) async -> String?
 }
 
 public struct GatewayTerminalSize: Codable, Sendable, Equatable {

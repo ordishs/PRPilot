@@ -193,6 +193,27 @@ public enum GatewayProjection {
         )
     }
 
+    public static func reviewerBadge(_ update: ReviewerUpdate) -> GatewayBadge {
+        let verb = update.requestedChanges ? "asked for changes" : "replied"
+        return GatewayBadge(
+            text: update.requestedChanges ? "Changes asked" : "Reply",
+            tone: update.requestedChanges ? .red : .blue,
+            help: "A reviewer \(verb) since you last pushed or replied."
+        )
+    }
+
+    public static func changeRequestBadge(_ tally: ChangeRequestTally, isOnMyPR: Bool) -> GatewayBadge {
+        if tally.isOutdatedOnly, isOnMyPR {
+            return GatewayBadge(
+                text: "Re-review",
+                tone: .orange,
+                help: "A reviewer asked for changes on an older commit. You have pushed since, "
+                    + "so it waits for them to look again."
+            )
+        }
+        return GatewayBadge(text: "changes", tone: .red, help: "A reviewer requested changes")
+    }
+
     public static func stepLabel(_ step: NextUpStep) -> String {
         switch step {
         case .startReview: return "Start review"
