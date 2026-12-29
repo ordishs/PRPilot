@@ -427,7 +427,8 @@ extension AppModel: GatewayBackend {
     }
 
     /// The badges of a board card, as `BoardCard` in `App/BoardView.swift` draws them.
-    private func gatewayBoardCard(for work: WorkItem) -> GatewayBoardCard {
+    private func gatewayBoardCard(for work: WorkItem) -> GatewayBoardCard? {
+        guard !isIssueCoveredByPR(work, among: reviews) else { return nil }
         let input = boardInput(for: work)
         var badges: [GatewayBadge] = []
 
@@ -612,7 +613,8 @@ extension AppModel {
             prepLog: (claudePrepLog[work.id] ?? []).suffix(50).map {
                 GatewayPrepEntry(at: $0.date, message: $0.message)
             },
-            board: gatewayBoardCard(for: work)
+            board: gatewayBoardCard(for: work),
+            autoLimits: hasAutoLimits(work.id)
         )
     }
 

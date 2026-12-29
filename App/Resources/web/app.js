@@ -27,7 +27,14 @@ import {
   needsSession,
   agentOptions,
   itemActions,
+  rebaseActions,
 } from '/detail.mjs'
+import { sendCommand, runCommand, fetchTranscript, fetchThread } from '/api.js'
+import { dateLabel } from '/trail.mjs'
+import { AgentTerminal } from '/terminal.js'
+import { Modal, AddPRSheet, AddIssueSheet, NewTaskSheet, ClonesSheet, pruneWorktrees } from '/dialogs.js'
+import { SettingsSheet } from '/settings-view.js'
+import { Board, CoordinatorPanel, RecentList, SwitcherOverlay, StatusDot } from '/panels.js'
 
 const TOKEN_KEY = 'prpilot.token'
 
@@ -97,36 +104,28 @@ const PRIMARY_LABELS = {
   markAuthorUpdateSeen: 'Mark update seen',
 }
 
-function newCommandID() {
-  if (crypto.randomUUID) return crypto.randomUUID()
-  return `c-${Date.now()}-${Math.random().toString(36).slice(2)}`
+const WIDE = window.matchMedia('(min-width: 900px)')
+
+function useWide() {
+  const [wide, setWide] = useState(WIDE.matches)
+  useEffect(() => {
+    const change = () => setWide(WIDE.matches)
+    WIDE.addEventListener('change', change)
+    return () => WIDE.removeEventListener('change', change)
+  }, [])
+  return wide
 }
 
-/// Commands are never applied optimistically. `startSession` takes real time on the Mac,
-/// and a guess the stream later contradicts is worse than a spinner.
-async function sendCommand(token, command) {
-  const response = await fetch('/api/command', {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ commandID: newCommandID(), command }),
-  })
+/// One real github.com window, reused. github.com refuses to be framed, so this stands in
+/// for the Mac's web pane.
+let companion = null
 
-  if (!response.ok) {
-    throw new Error(`Command failed (${response.status})`)
-  }
-  return response.json()
+function showGitHub(url) {
+  companion = window.open(url, 'prpilot-github', 'popup,width=1200,height=900')
 }
 
-async function fetchTranscript(token, id, limit = 80) {
-  const response = await fetch(
-    `/api/transcript?id=${encodeURIComponent(id)}&limit=${limit}`,
-    { headers: { authorization: `Bearer ${token}` } }
-  )
-  if (!response.ok) throw new Error(`Transcript failed (${response.status})`)
-  return response.json()
+function followGitHub(url) {
+  if (companion && !companion.closed && url) companion.location.replace(url)
 }
 
 function clockTime(iso) {
@@ -217,14 +216,6 @@ function Conversation({ item, token, onError }) {
   `
 }
 
-async function fetchThread(token, id) {
-  const response = await fetch(`/api/github?id=${encodeURIComponent(id)}`, {
-    headers: { authorization: `Bearer ${token}` },
-  })
-  if (!response.ok) throw new Error(`GitHub failed (${response.status})`)
-  return response.json()
-}
-
 function stamp(iso) {
   if (!iso) return ''
   const at = new Date(iso)
@@ -294,40 +285,13 @@ function elapsed(seconds) {
   return `${Math.round(minutes / 60)}h`
 }
 
-/// Short relative age. A phone row has no space for a date, and "14m" answers the
-/// question a timestamp would.
-function ago(iso) {
-  if (!iso) return ''
-  const then = new Date(iso).getTime()
-  if (Number.isNaN(then)) return ''
-  const seconds = Math.max(0, (Date.now() - then) / 1000)
-  if (seconds < 90) return `${Math.round(seconds)}s`
-  const minutes = seconds / 60
-  if (minutes < 90) return `${Math.round(minutes)}m`
-  const hours = minutes / 60
-  if (hours < 36) return `${Math.round(hours)}h`
-  return `${Math.round(hours / 24)}d`
-}
-
 const RESOURCE_GLYPHS = { worktree: '▤', session: '›_', web: '◎' }
 
-const STATUS_TONES = {
-  starting: 'orange',
-  working: 'orange',
-  'awaiting input': 'blue',
-  idle: 'green',
-  finished: 'green',
-  limited: 'red',
-  failed: 'red',
-}
-
-/// The Mac row's trailing status dot: the agent's state at a glance.
-function StatusDot({ agent }) {
-  if (!agent) return null
-  return html`<span
-    class=${`status-dot ${STATUS_TONES[agent.status] || 'grey'}`}
-    title=${`${agent.kind} · ${agent.status}`}
-  ></span>`
+function resourceHelp(option, item) {
+  if (!item.resources.includes(option.key)) return `No ${option.label.toLowerCase()} for this item`
+  if (option.key === 'session') return `${item.agent?.kind ?? 'Agent'} session is live`
+  if (option.key === 'worktree' && item.detail?.worktreePath) return `Worktree: ${item.detail.worktreePath}`
+  return option.help
 }
 
 /// One sidebar row, laid out as the Mac draws it: number and title, badges, label,
@@ -364,7 +328,7 @@ function Row({ item, selected, resourceFilters, onOpen, onMenu }) {
 
   return html`
     <button
-      class=${`row${dim ? ' dim' : ''}${selected ? ' selected' : ''}`}
+      class=${`row${dim ? ' dim' : ''}${selected ? ' selected' : ''}${item.detail?.wantsAttention ? ' attention' : ''}`}
       onClick=${click}
       onTouchStart=${press}
       onTouchEnd=${cancel}
@@ -399,11 +363,11 @@ function Row({ item, selected, resourceFilters, onOpen, onMenu }) {
               <span
                 key=${option.key}
                 class=${item.resources.includes(option.key) ? 'res on' : 'res'}
-                title=${option.help}
+                title=${resourceHelp(option, item)}
               >${RESOURCE_GLYPHS[option.key] || '•'}</span>
             `
           )}
-          <span class="row-age">${ago(item.lastActivityAt)}</span>
+          <span class="row-age" title=${item.lastActivityAt ? `Last activity: ${new Date(item.lastActivityAt).toLocaleString()}` : ''}>${dateLabel(item.lastActivityAt)}</span>
         </div>
       </div>
       <${StatusDot} agent=${item.agent} />
@@ -427,11 +391,12 @@ function FilterBar({ query, onQuery, sort, sorts, onSort }) {
         ${query &&
           html`<button class="clear" onClick=${() => onQuery('')} aria-label="Clear search">✕</button>`}
       </div>
-      <select class="sort" value=${sort} onChange=${(event) => onSort(event.target.value)}>
-        ${sorts.map(
-          (option) => html`<option key=${option.key} value=${option.key}>${option.label}</option>`
-        )}
-      </select>
+      ${sorts &&
+        html`<select class="sort" value=${sort} onChange=${(event) => onSort(event.target.value)}>
+          ${sorts.map(
+            (option) => html`<option key=${option.key} value=${option.key}>${option.label}</option>`
+          )}
+        </select>`}
     </div>
   `
 }
@@ -510,15 +475,18 @@ function saveCollapsed(set) {
 
 /// The Mac sidebar: all three sections in one scrolling list, each with a collapsible
 /// heading and a count. Search and pills narrow every section, as on the Mac.
-function Sidebar({ snapshot, query, selection, sort, counts, openID, onOpen, onMenu }) {
-  const [collapsed, setCollapsed] = useState(loadCollapsed)
+function Sidebar({ snapshot, query, selection, sort, counts, openID, onOpen, onMenu, onCollapse }) {
+  const [local, setLocal] = useState(loadCollapsed)
+  // The Mac layout shares the Mac's collapsed sections. The phone keeps its own.
+  const collapsed = onCollapse ? new Set(snapshot.workspace.collapsed) : local
   const narrowed = query.trim() !== '' || !selectionIsEmpty(selection)
   const total = SECTION_ORDER.reduce((sum, kind) => sum + counts[kind], 0)
 
   const toggleSection = (kind) => {
-    const next = toggled(collapsed, kind)
+    if (onCollapse) return onCollapse(kind, !collapsed.has(kind))
+    const next = toggled(local, kind)
     saveCollapsed(next)
-    setCollapsed(next)
+    setLocal(next)
   }
 
   return html`
@@ -530,7 +498,7 @@ function Sidebar({ snapshot, query, selection, sort, counts, openID, onOpen, onM
         const items = visibleItems(snapshot, kind, query, selection, sort)
         const open = !collapsed.has(kind)
         return html`
-          <section key=${kind} class="section">
+          <section key=${kind} class=${`section ${kind}`}>
             <button
               class="section-head"
               aria-expanded=${open}
@@ -587,6 +555,11 @@ function TokenPrompt({ onToken, failed }) {
 
 async function runEntry(entry, { token, onError, onNotice }) {
   if (entry.choices) return { choices: entry.choices }
+
+  if (entry.action) {
+    entry.action()
+    return {}
+  }
 
   if (entry.copy) {
     try {
@@ -670,24 +643,126 @@ function MenuHost({ menu, onMenu, token, onError, onNotice }) {
   `
 }
 
-function RebaseBanner({ rebase }) {
+function RebaseBanner({ rebase, actions, onAction }) {
   if (!rebase) return null
 
-  if (rebase.state === 'conflicted') {
-    const count = rebase.files.length
-    return html`
-      <div class="banner warn">
-        Rebase paused — ${count} conflict${count === 1 ? '' : 's'}. Resolve it on the Mac.
-      </div>
-    `
-  }
+  const count = rebase.files.length
+  const conflicted = rebase.state === 'conflicted'
 
   return html`
-    <div class="banner error">Rebase failed: ${rebase.message}. Dismiss it on the Mac.</div>
+    <div class=${conflicted ? 'banner warn' : 'banner error'}>
+      ${conflicted
+        ? `Rebase paused — ${count} conflict${count === 1 ? '' : 's'}.`
+        : `Rebase failed: ${rebase.message}.`}
+      ${actions.length === 0 && ' Remote control is off, so finish it on the Mac.'}
+      <div class="banner-buttons">
+        ${actions.map((action) => html`<button key=${action.key} onClick=${() => onAction(action)}>${action.label}</button>`)}
+      </div>
+    </div>
   `
 }
 
-function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
+function Questions({ item, token, report }) {
+  const [selected, setSelected] = useState([])
+
+  return item.detail.questions.map((question) => {
+    const answer = (choices) =>
+      runCommand(token, { type: 'answerQuestion', id: item.id, question: question.question, choices }, report)
+    const pick = (label) => {
+      if (!question.multiSelect) return answer([label])
+      setSelected((current) =>
+        current.includes(label) ? current.filter((l) => l !== label) : [...current, label]
+      )
+    }
+
+    return html`
+      <div key=${question.question} class="question">
+        <div class="question-head">
+          <div>
+            <div class="row-meta">The agent asked this before it stopped</div>
+            <strong>${question.question}</strong>
+          </div>
+          <button
+            title="Hide these options and answer in the terminal instead"
+            onClick=${() => runCommand(token, { type: 'dismissQuestion', id: item.id, question: question.question }, report)}
+          >Dismiss</button>
+        </div>
+        <div class="options">
+          ${question.options.map(
+            (option) => html`<button key=${option.label} title=${option.detail} class=${selected.includes(option.label) ? 'on' : ''} onClick=${() => pick(option.label)}>${option.label}</button>`
+          )}
+        </div>
+        ${question.multiSelect &&
+          html`<button disabled=${selected.length === 0} onClick=${() => answer(selected)}>Send answer</button>`}
+      </div>
+    `
+  })
+}
+
+function PrepLog({ entries }) {
+  if (entries.length === 0) return null
+  return html`<div class="prep-log">
+    ${entries.map((entry, index) => html`<div key=${index}>${clockTime(entry.at)}  ${entry.message}</div>`)}
+  </div>`
+}
+
+/// The agent tab, state for state as ClaudePaneView draws it.
+function AgentPane({ item, snapshot, token, onError, report, busy, run }) {
+  const detail = detailOf(item)
+  const [asText, setAsText] = useState(false)
+  const control = snapshot.access.allowControl
+  const start = () => run({ type: 'startSession', id: item.id, forceFresh: false }, 'start')
+  const retry = html`<button class="start" disabled=${busy !== null} onClick=${start}>Retry</button>`
+
+  if (item.isDisabled) return html`<p class="conv-note">This item is disabled.</p>`
+
+  if (detail.paneState === 'preparing') {
+    return html`
+      <p class="conv-note">${detail.prepLog.at(-1)?.message || 'Preparing…'}</p>
+      <${PrepLog} entries=${detail.prepLog} />
+    `
+  }
+  if (detail.paneState === 'failed') {
+    return html`
+      <div class="banner error">Couldn't prepare the worktree: ${detail.paneMessage}</div>
+      <${PrepLog} entries=${detail.prepLog} />
+      ${retry}
+    `
+  }
+  if (detail.paneState === 'unavailable') {
+    return html`<div class="banner error">claude not found: ${detail.paneMessage}</div>${retry}`
+  }
+  if (detail.paneState !== 'live') {
+    return html`
+      <p class="conv-note">No session yet.</p>
+      <button class="start" disabled=${busy !== null} onClick=${start}>
+        ${busy === 'start' ? 'Working…' : 'Start'}
+      </button>
+    `
+  }
+
+  const exited = item.agent?.status === 'finished' || item.agent?.status === 'failed'
+
+  return html`
+    ${detail.autoLimits && html`<div class="auto-limits">🔒 AUTO limits</div>`}
+    <${Questions} item=${item} token=${token} report=${report} />
+    ${exited &&
+      html`<div class="banner">
+        ${item.agent.kind} exited
+        <button onClick=${() => run({ type: 'restartSession', id: item.id }, 'restart')}>Restart</button>
+      </div>`}
+    ${control &&
+      html`<div class="segments view-switch">
+        <button class=${asText ? '' : 'on'} onClick=${() => setAsText(false)}>Terminal</button>
+        <button class=${asText ? 'on' : ''} onClick=${() => setAsText(true)}>Conversation</button>
+      </div>`}
+    ${control && !asText
+      ? html`<${AgentTerminal} key=${`${item.id}-${detail.agentKey}`} token=${token} id=${item.id} onError=${onError} />`
+      : html`<${Conversation} item=${item} token=${token} onError=${onError} />`}
+  `
+}
+
+function Detail({ item, snapshot, token, wide, onBack, onError, onNotice }) {
   const [busy, setBusy] = useState(null)
   const [chosen, setChosen] = useState(null)
   const [menu, setMenu] = useState(null)
@@ -720,6 +795,7 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
   // session to it. Each agent keeps its own conversation to come back to.
   const chooseTab = (key) => {
     setChosen(key)
+    if (key === 'github' && wide && item.url) showGitHub(item.url)
     if (key !== 'github' && key !== detail.agentKey) {
       run({ type: 'setAgent', id: item.id, agent: key }, 'switch')
     }
@@ -742,6 +818,26 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
         after: () => setChosen(option.key),
       })),
     })
+  }
+
+  // ⌘1 is the agent and ⌘2 is GitHub, as on the Mac. A browser tab keeps those chords
+  // for its own tabs; the installed app window passes them through.
+  useEffect(() => {
+    const down = (event) => {
+      if (!event.metaKey && !event.ctrlKey) return
+      if (event.key !== '1' && event.key !== '2') return
+      if (event.key === '1' && item.isDisabled) return
+      event.preventDefault()
+      chooseTab(event.key === '1' ? detail.agentKey : 'github')
+    }
+    window.addEventListener('keydown', down)
+    return () => window.removeEventListener('keydown', down)
+  })
+
+  const report = { onError, onNotice }
+  const onRebase = (action) => {
+    if (action.key === 'resolve') return chooseTab(detail.agentKey)
+    runCommand(token, action.command, report)
   }
 
   useEffect(() => {
@@ -784,7 +880,7 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
       ${item.attentionReason &&
         html`<div class="banner">${item.attentionReason}</div>`}
 
-      <${RebaseBanner} rebase=${detail.rebase} />
+      <${RebaseBanner} rebase=${detail.rebase} actions=${rebaseActions(snapshot, item)} onAction=${onRebase} />
 
       <div class="segments" role="tablist">
         ${detailTabs(item).map(
@@ -842,7 +938,9 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
           </div>
 
           ${item.url &&
-            html`<a class="external" href=${item.url} target="_blank" rel="noreferrer">Open on GitHub ↗</a>`}
+            (wide
+              ? html`<button class="external" onClick=${() => showGitHub(item.url)}>Open GitHub window ↗</button>`
+              : html`<a class="external" href=${item.url} target="_blank" rel="noreferrer">Open on GitHub ↗</a>`)}
 
           <div class="label">Discussion</div>
           <${GitHubThread} item=${item} token=${token} onError=${onError} />
@@ -861,22 +959,16 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
           </div>
 
           ${switching && html`<p class="conv-note">Switching to ${agentName(pane) || pane}…</p>`}
-          ${!switching && detail.paneState === 'live' &&
-            html`<${Conversation} item=${item} token=${token} onError=${onError} />`}
-          ${!switching && detail.paneState === 'idle' &&
-            html`
-              <p class="conv-note">No session yet.</p>
-              <button
-                class="start"
-                disabled=${busy !== null}
-                onClick=${() => run({ type: 'startSession', id: item.id, forceFresh: false }, 'start')}
-              >
-                ${busy === 'start' ? 'Working…' : 'Start'}
-              </button>
-            `}
-          ${!switching && detail.paneState === 'preparing' && html`<p class="conv-note">Preparing the worktree…</p>`}
-          ${!switching && (detail.paneState === 'failed' || detail.paneState === 'unavailable') &&
-            html`<div class="banner error">${detail.paneMessage || 'The agent could not start.'}</div>`}
+          ${!switching &&
+            html`<${AgentPane}
+              item=${item}
+              snapshot=${snapshot}
+              token=${token}
+              onError=${onError}
+              report=${report}
+              busy=${busy}
+              run=${run}
+            />`}
         `}
 
       ${primaryCommand &&
@@ -904,8 +996,69 @@ function Detail({ item, snapshot, token, onBack, onError, onNotice }) {
   `
 }
 
+const VIEW_KEY = 'prpilot.viewMode'
+
+/// The toolbar of the Mac window. The phone gets the same buttons under its header.
+function Toolbar({ snapshot, view, onView, sort, onSort, openID, onJump, coordinatorOpen, onCoordinator, onRefresh, onMenu, onSheet, onPrune }) {
+  const [recent, setRecent] = useState(false)
+  const { nextUp, auto } = snapshot.workspace
+  const control = snapshot.access.allowControl
+  const count = nextUp.length
+
+  const addMenu = () => onMenu({
+    title: 'Add',
+    entries: [
+      { label: 'New Task…', action: () => onSheet('task') },
+      { label: 'Add PR by URL…', action: () => onSheet('pr') },
+      { label: 'Add Issue by URL…', action: () => onSheet('issue') },
+    ],
+  })
+  const repoMenu = () => onMenu({
+    title: 'Repositories',
+    entries: [
+      { label: 'Manage Local Clones…', action: () => onSheet('clones') },
+      { label: 'Prune Orphaned Worktrees…', action: onPrune },
+    ],
+  })
+
+  return html`
+    <nav class="toolbar">
+      <div class="segments" title="Switch between the list and the kanban board">
+        <button class=${view === 'list' ? 'on' : ''} onClick=${() => onView('list')}>List</button>
+        <button class=${view === 'board' ? 'on' : ''} onClick=${() => onView('board')}>Board</button>
+      </div>
+      <div class="popover-anchor">
+        <button title="Tickets you opened, newest first" onClick=${() => setRecent(!recent)}>↺ Recent</button>
+        ${recent &&
+          html`<div class="popover-backdrop" onClick=${() => setRecent(false)}></div>
+            <div class="popover">
+              <${RecentList} snapshot=${snapshot} openID=${openID} onJump=${(id) => { setRecent(false); onJump(id) }} />
+            </div>`}
+      </div>
+      <button
+        class=${`coordinator-pill${count > 0 ? ' busy' : ''}${coordinatorOpen ? ' on' : ''}`}
+        title=${count === 0 ? 'Nothing needs you' : `${count} ${count === 1 ? 'ticket needs' : 'tickets need'} you · show Next up`}
+        onClick=${onCoordinator}
+      >☰ ${count}${auto && html`<span class="auto">AUTO</span>`}</button>
+      ${onSort &&
+        html`<select class="sort" value=${sort} title="Sort items within each section" onChange=${(event) => onSort(event.target.value)}>
+          ${snapshot.listing.sorts.map((option) => html`<option key=${option.key} value=${option.key}>${option.label}</option>`)}
+        </select>`}
+      <button title="Run discovery again and refresh every open item (⇧⌘R)" onClick=${onRefresh}>⟳ Refresh All</button>
+      <button onClick=${addMenu}>+ Add</button>
+      <button disabled=${!control} title=${control ? '' : 'Remote control is off at the Mac'} onClick=${repoMenu}>Repositories</button>
+      <button title="Settings" onClick=${() => onSheet('settings')}>⚙ Settings</button>
+    </nav>
+  `
+}
+
 function App() {
   const [token, setToken] = useState(loadToken)
+  const wide = useWide()
+  const [view, setViewState] = useState(() => localStorage.getItem(VIEW_KEY) || 'list')
+  const [coordinatorOpen, setCoordinatorOpen] = useState(false)
+  const [previewID, setPreviewID] = useState(null)
+  const [sheet, setSheet] = useState(null)
   const [openID, setOpenID] = useState(null)
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
@@ -939,6 +1092,57 @@ function App() {
     if (openID && snapshot && !open) setOpenID(null)
   }, [openID, snapshot, open])
 
+  const report = { onError: setError, onNotice: setNotice }
+  const send = (command) => runCommand(token, command, report)
+
+  const setView = (next) => {
+    localStorage.setItem(VIEW_KEY, next)
+    setViewState(next)
+  }
+
+  // Selecting an item does what it does on the Mac: it joins the recent trail, clears its
+  // unseen state and moves the GitHub window.
+  const visit = (id) => {
+    send({ type: 'markOpened', id })
+    if (wide) followGitHub(findItem(snapshot, id)?.url)
+  }
+  const select = (id) => {
+    setOpenID(id)
+    visit(id)
+  }
+  const jump = (id) => {
+    setPreviewID(null)
+    setView('list')
+    select(id)
+  }
+
+  const appearance = snapshot?.workspace.appearance
+  useEffect(() => {
+    if (appearance) document.documentElement.dataset.theme = appearance
+  }, [appearance])
+
+  useEffect(() => {
+    const down = (event) => {
+      const chord = (event.metaKey || event.ctrlKey) && event.shiftKey
+      if (chord && event.key.toLowerCase() === 'r') {
+        event.preventDefault()
+        send({ type: 'refreshAll' })
+        return
+      }
+      if (chord && event.key.toLowerCase() === 'l') {
+        event.preventDefault()
+        setSheet('clones')
+        return
+      }
+      const typing = event.target.closest?.('input, textarea, select, .terminal')
+      if (!wide || typing || !open || (event.key !== 'Delete' && event.key !== 'Backspace')) return
+      const remove = itemActions(snapshot, open).find((entry) => entry.key === 'remove')
+      runEntry(remove, { token, ...report })
+    }
+    window.addEventListener('keydown', down)
+    return () => window.removeEventListener('keydown', down)
+  })
+
   if (!token) {
     return html`<${TokenPrompt} onToken=${pair} failed=${false} />`
   }
@@ -951,16 +1155,58 @@ function App() {
     return html`<div class="prompt"><p>Connecting…</p></div>`
   }
 
-  const counts = sectionCounts(snapshot, query, selection)
+  // The Mac layout shares the Mac's sort and Hide parked. The phone keeps its own.
+  const activeSort = wide ? snapshot.listing.sort : sort
+  const activeSelection = wide ? { ...selection, hideParked: snapshot.listing.hideParked } : selection
+  const changeSelection = (next) => {
+    if (wide && next.hideParked !== activeSelection.hideParked) {
+      send({ type: 'setHideParked', enabled: next.hideParked })
+    }
+    setSelection(next)
+  }
+  const counts = sectionCounts(snapshot, query, activeSelection)
+  const preview = previewID ? findItem(snapshot, previewID) : null
+  const closeSheet = () => setSheet(null)
+  const itemMenu = (item) => setMenu({ title: item.title, entries: itemActions(snapshot, item) })
+  const detail = (item, onBack) => html`
+    <${Detail}
+      key=${item.id}
+      wide=${wide}
+      onBack=${onBack}
+      item=${item}
+      snapshot=${snapshot}
+      token=${token}
+      onError=${setError}
+      onNotice=${setNotice}
+    />
+  `
 
   return html`
-    <div class=${open ? 'app has-open' : 'app'}>
+    <div class=${open && view === 'list' ? 'app has-open' : 'app'}>
       <div class="chrome">
         ${!connected && html`<div class="offline">Reconnecting…</div>`}
         ${error && html`<div class="error" onClick=${() => setError(null)}>${error}</div>`}
         ${notice && html`<div class="notice" onClick=${() => setNotice(null)}>${notice}</div>`}
       </div>
-      <div class="layout">
+      <${Toolbar}
+        snapshot=${snapshot}
+        view=${view}
+        onView=${setView}
+        sort=${activeSort}
+        onSort=${wide && view === 'list' ? (next) => send({ type: 'setSort', sort: next }) : null}
+        openID=${openID}
+        onJump=${jump}
+        coordinatorOpen=${coordinatorOpen}
+        onCoordinator=${() => setCoordinatorOpen(!coordinatorOpen)}
+        onRefresh=${() => send({ type: 'refreshAll' })}
+        onMenu=${setMenu}
+        onSheet=${setSheet}
+        onPrune=${() => pruneWorktrees(token, report)}
+      />
+      <div class="workspace">
+      ${view === 'board'
+        ? html`<${Board} snapshot=${snapshot} onPreview=${(id) => { setPreviewID(id); visit(id) }} onOpen=${jump} />`
+        : html`<div class="layout">
         <aside class="sidebar">
           <div class="side-chrome">
             <header class="bar">
@@ -978,43 +1224,56 @@ function App() {
               query=${query}
               onQuery=${setQuery}
               sort=${sort}
-              sorts=${snapshot.listing.sorts}
+              sorts=${wide ? null : snapshot.listing.sorts}
               onSort=${setSort}
             />
             <${Pills}
               listing=${snapshot.listing}
               counts=${pillCounts(snapshot)}
-              selection=${selection}
-              onSelection=${setSelection}
+              selection=${activeSelection}
+              onSelection=${changeSelection}
             />
           </div>
           <${Sidebar}
             snapshot=${snapshot}
             query=${query}
-            selection=${selection}
-            sort=${sort}
+            selection=${activeSelection}
+            sort=${activeSort}
             counts=${counts}
             openID=${openID}
-            onOpen=${setOpenID}
-            onMenu=${(item) => setMenu({ title: item.title, entries: itemActions(snapshot, item) })}
+            onOpen=${select}
+            onMenu=${itemMenu}
+            onCollapse=${wide ? (section, enabled) => send({ type: 'setSectionCollapsed', section, enabled }) : null}
           />
         </aside>
         <main class="main">
-          ${open
-            ? html`
-                <${Detail}
-                  key=${open.id}
-                  onBack=${() => setOpenID(null)}
-                  item=${open}
-                  snapshot=${snapshot}
-                  token=${token}
-                  onError=${setError}
-                  onNotice=${setNotice}
-                />
-              `
-            : html`<p class="main-empty">Select an item.</p>`}
+          ${open ? detail(open, () => setOpenID(null)) : html`<p class="main-empty">Select a review</p>`}
         </main>
+      </div>`}
+      ${coordinatorOpen &&
+        html`<${CoordinatorPanel}
+          snapshot=${snapshot}
+          token=${token}
+          onClose=${() => setCoordinatorOpen(false)}
+          onJump=${jump}
+          onError=${setError}
+        />`}
       </div>
+      ${preview &&
+        html`<${Modal} title=${preview.title} wide onClose=${() => setPreviewID(null)}>
+          <div class="preview">${detail(preview, () => setPreviewID(null))}</div>
+          <div class="modal-buttons">
+            <button onClick=${() => jump(preview.id)}>Show in List</button>
+            <button onClick=${() => setPreviewID(null)}>Close</button>
+          </div>
+        <//>`}
+      ${sheet === 'pr' && html`<${AddPRSheet} token=${token} onClose=${closeSheet} />`}
+      ${sheet === 'issue' && html`<${AddIssueSheet} token=${token} onClose=${closeSheet} />`}
+      ${sheet === 'task' && html`<${NewTaskSheet} repos=${snapshot.workspace.repos} token=${token} onClose=${closeSheet} />`}
+      ${sheet === 'clones' && html`<${ClonesSheet} repos=${snapshot.workspace.repos} token=${token} onClose=${closeSheet} />`}
+      ${sheet === 'settings' &&
+        html`<${SettingsSheet} token=${token} access=${snapshot.access} warnings=${snapshot.warnings} onClose=${closeSheet} />`}
+      <${SwitcherOverlay} snapshot=${snapshot} onJump=${jump} />
       <${MenuHost}
         menu=${menu}
         onMenu=${setMenu}

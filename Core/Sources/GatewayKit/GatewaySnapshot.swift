@@ -145,6 +145,7 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
     public var questions: [GatewayQuestion]
     public var prepLog: [GatewayPrepEntry]
     public var board: GatewayBoardCard?
+    public var autoLimits: Bool
 
     public init(
         pane: String = "github",
@@ -167,7 +168,8 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         wantsAttention: Bool = false,
         questions: [GatewayQuestion] = [],
         prepLog: [GatewayPrepEntry] = [],
-        board: GatewayBoardCard? = nil
+        board: GatewayBoardCard? = nil,
+        autoLimits: Bool = false
     ) {
         self.pane = pane
         self.paneState = paneState
@@ -190,6 +192,7 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         self.questions = questions
         self.prepLog = prepLog
         self.board = board
+        self.autoLimits = autoLimits
     }
 
     public static let empty = GatewayDetail()

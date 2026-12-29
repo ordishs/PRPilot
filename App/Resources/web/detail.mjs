@@ -110,8 +110,36 @@ export function itemActions(snapshot, item) {
       ],
     })
   }
+  const control = snapshot.access?.allowControl === true
+  if (control && detail.canRebase) {
+    actions.push({ key: 'rebase', label: `Rebase on ${item.baseBranch}`, command: { type: 'rebase', id } })
+  }
+  if (control && detail.canPush) {
+    actions.push({ key: 'push', label: 'Push', command: { type: 'push', id } })
+  }
   if (detail.sessionID) {
     actions.push({ key: 'copySession', label: 'Copy Session ID', copy: detail.sessionID })
+  }
+  if (detail.worktreePath) {
+    actions.push({ key: 'copyWorktree', label: 'Copy Worktree Path', copy: shellQuote(detail.worktreePath) })
+  }
+  if (control && item.localChanges > 0) {
+    const changes = `${item.localChanges} local change${item.localChanges === 1 ? '' : 's'}`
+    actions.push({
+      key: 'discard',
+      label: 'Discard Local Changes & Refresh…',
+      danger: true,
+      confirm: `Discard local changes? This throws away ${changes} in the review worktree and fast-forwards it to the PR head. The changes cannot be recovered.`,
+      command: { type: 'discardLocalChanges', id },
+    })
+  }
+  if (detail.sessionID) {
+    actions.push({
+      key: 'clearSession',
+      label: 'Clear Claude Session',
+      confirm: 'Clear the session? The current conversation cannot be resumed.',
+      command: { type: 'clearSession', id },
+    })
   }
   if (!item.isDisabled) {
     actions.push({
@@ -123,6 +151,9 @@ export function itemActions(snapshot, item) {
   }
   if (detail.canClearAuthorBadge) {
     actions.push({ key: 'clearAuthorBadge', label: 'Clear Author Badge', command: { type: 'markAuthorUpdateSeen', id } })
+  }
+  if (detail.canClearReviewerBadge) {
+    actions.push({ key: 'clearReviewerBadge', label: 'Clear Reviewer Badge', command: { type: 'markReviewerUpdateSeen', id } })
   }
   if (detail.canClearLimit) {
     actions.push({ key: 'clearLimit', label: 'Clear Limit Badge', command: { type: 'clearAgentLimit', id } })
@@ -140,13 +171,38 @@ export function itemActions(snapshot, item) {
     label: item.isDisabled ? 'Enable' : 'Disable',
     command: { type: 'setDisabled', id, disabled: !item.isDisabled },
   })
+  const losesWork = control && item.localChanges > 0
   actions.push({
     key: 'remove',
     label: 'Remove from List',
     danger: true,
-    confirm: 'Remove this item? Its worktree is deleted from the Mac.',
-    command: { type: 'removeItem', id },
+    confirm: losesWork
+      ? 'Remove this item? Its worktree holds uncommitted changes. They are deleted from the Mac and cannot be recovered.'
+      : 'Remove this item? Its worktree is deleted from the Mac.',
+    command: losesWork ? { type: 'removeItem', id, force: true } : { type: 'removeItem', id },
   })
 
   return actions
+}
+
+/// The buttons of the Mac's rebase banner. `resolve` only switches to the agent tab.
+export function rebaseActions(snapshot, item) {
+  const { rebase } = detailOf(item)
+  if (!rebase || snapshot.access?.allowControl !== true) return []
+  const id = item.id
+
+  if (rebase.state === 'failed') {
+    return [{ key: 'dismiss', label: 'Dismiss', command: { type: 'abortRebase', id } }]
+  }
+  return [
+    { key: 'resolve', label: 'Resolve in Claude' },
+    { key: 'continue', label: 'Continue', command: { type: 'continueRebase', id } },
+    { key: 'abort', label: 'Abort', command: { type: 'abortRebase', id } },
+  ]
+}
+
+/// ShellQuoting.quote on the Mac, so a pasted `cd` works with a space in the path.
+function shellQuote(value) {
+  if (/^[A-Za-z0-9._\-/:=@+,]+$/.test(value)) return value
+  return `'${value.replaceAll("'", "'\\''")}'`
 }

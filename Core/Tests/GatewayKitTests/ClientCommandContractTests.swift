@@ -12,7 +12,7 @@ private var clientSource: String {
             .deletingLastPathComponent()   // Core
             .deletingLastPathComponent()   // repo root
             .appendingPathComponent("App/Resources/web")
-        return try ["app.js", "detail.mjs"]
+        return try ["app.js", "api.js", "detail.mjs", "dialogs.js", "panels.js"]
             .map { try String(contentsOf: root.appendingPathComponent($0), encoding: .utf8) }
             .joined(separator: "\n")
     }
@@ -52,7 +52,7 @@ private func commandTypes(in source: String) -> [String] {
     for type in types {
         // Every command the client builds carries an id except refreshAll, and the extra
         // keys are ignored by the decoder, so one shape covers them all.
-        let json = #"{"type":"\#(type)","id":"a#1","disabled":true,"forceFresh":true,"pane":"github","label":"x","status":"done","agent":"codex","text":"x","url":"https://example.com"}"#
+        let json = #"{"type":"\#(type)","id":"a#1","disabled":true,"forceFresh":true,"pane":"github","label":"x","status":"done","agent":"codex","text":"x","url":"https://example.com","repo":"github.com/o/r","branch":"b","path":"/p","enabled":true,"sort":"recent","section":"issues","question":"q","choices":["y"]}"#
         #expect(
             throws: Never.self,
             "client sends '\(type)', which the server cannot decode"
@@ -62,13 +62,13 @@ private func commandTypes(in source: String) -> [String] {
     }
 }
 
-@Test func theClientNeverSendsAGitCommand() throws {
+@Test func theClientOffersTheGitActionsOfTheMacMenu() throws {
     let types = commandTypes(in: try clientSource)
-    let git = ["push", "rebase", "continueRebase", "abortRebase", "forcePush", "discardLocalChanges"]
 
-    for forbidden in git {
-        #expect(!types.contains(forbidden), "the client must not offer '\(forbidden)'")
+    for expected in ["push", "rebase", "continueRebase", "abortRebase", "discardLocalChanges"] {
+        #expect(types.contains(expected), "the client does not offer '\(expected)'")
     }
+    #expect(!types.contains("forcePush"))
 }
 
 @Test func theClientHasATitleForEverySectionTheServerSends() throws {
