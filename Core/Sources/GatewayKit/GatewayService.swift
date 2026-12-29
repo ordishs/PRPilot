@@ -7,7 +7,7 @@ public final class GatewayService {
     private let backend: any GatewayBackend
     public let host: String
     public let port: Int
-    private let token: String
+    public let token: String
     private let appVersion: String
     private let webRoot: URL?
     private let broadcaster: SnapshotBroadcaster
@@ -40,7 +40,9 @@ public final class GatewayService {
     /// Where a reverse proxy on another tailnet node should point.
     public var proxyTarget: String { "http://\(host):\(port)" }
 
-    public func start() {
+    /// `previous` is what `stop()` returned for the service this one replaces. The new
+    /// listener waits for it, because the port stays taken until the old one has closed.
+    public func start(after previous: Task<Void, Never>? = nil) {
         guard runTask == nil else { return }
 
         let router = GatewayRouter.make(
@@ -61,6 +63,9 @@ public final class GatewayService {
         )
 
         runTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+
             do {
                 try await app.runService()
             } catch {
@@ -69,9 +74,13 @@ public final class GatewayService {
         }
     }
 
-    public func stop() {
-        runTask?.cancel()
+    /// Returns the run that is ending, for the `start(after:)` of a replacement.
+    @discardableResult
+    public func stop() -> Task<Void, Never>? {
+        let ending = runTask
+        ending?.cancel()
         runTask = nil
         Task { [broadcaster] in await broadcaster.shutdown() }
+        return ending
     }
 }

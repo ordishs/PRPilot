@@ -7,6 +7,10 @@ import SwiftTerm
 @Observable
 public final class AgentSession {
     public private(set) var state: AgentSessionState = .starting
+    /// Different for every process any session starts, so a watcher can tell a restarted
+    /// terminal from the one it was drawing.
+    public private(set) var generation = 0
+    private static var lastGeneration = 0
     public let spec: AgentLaunchSpec
     public let terminalView: AgentTerminalView
 
@@ -59,6 +63,8 @@ public final class AgentSession {
     }
 
     public func start() {
+        Self.lastGeneration += 1
+        generation = Self.lastGeneration
         if spec.executable.hasPrefix("/") {
             guard FileManager.default.isExecutableFile(atPath: spec.executable) else {
                 state = .failedToLaunch("\(spec.executableName) not found at \(spec.executable)")
@@ -114,8 +120,17 @@ public final class AgentSession {
         guard terminalView.window == nil, (20...500).contains(columns), (5...200).contains(rows) else {
             return false
         }
-        terminalView.resize(cols: columns, rows: rows)
+        // `TerminalView.resize` also soft-resets the terminal, which drops modes the running
+        // program has set and will not set again.
+        let terminal = terminalView.getTerminal()
+        terminal.resize(cols: columns, rows: rows)
+        terminalView.sizeChanged(source: terminal)
         return true
+    }
+
+    /// Ends every stream `output()` gave out. The program keeps running.
+    public func endOutput() {
+        terminalView.endOutput()
     }
 
     public func applyAppearance(isDark: Bool) {

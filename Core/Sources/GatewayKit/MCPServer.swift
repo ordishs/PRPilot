@@ -36,6 +36,7 @@ enum MCPServer {
     }
 
     private static let id = text("id", "Item id, from list_items")
+    private static let sessionID = text("id", "Item id, from list_items, or coordinator for the coordinator agent")
 
     private static func onItem(_ name: String, _ command: String, _ help: String) -> CommandTool {
         CommandTool(name: name, command: command, help: help, parameters: [id])
@@ -61,7 +62,7 @@ enum MCPServer {
             parameters: [id, flag("fresh", "End the current conversation and start a new one", required: false, key: "forceFresh")]
         ),
         onItem("clear_session", "clearSession", "End the session and start a new one. The old conversation cannot be resumed."),
-        CommandTool(name: "send_prompt", command: "sendPrompt", help: "Type a prompt into a live agent session.", parameters: [id, text("text", "The prompt")]),
+        CommandTool(name: "send_prompt", command: "sendPrompt", help: "Type a prompt into a live agent session.", parameters: [sessionID, text("text", "The prompt")]),
         CommandTool(name: "set_agent", command: "setAgent", help: "Choose the agent for an item. Omit agent to follow the default.", parameters: [id, text("agent", "claudeCode, codex or pi", required: false)]),
         onItem("hand_over", "handOver", "Hand a blocked item to the failover agent with a handover note."),
         onItem("run_step", "runStep", "Run the next-up step of an item, from get_next_up."),
@@ -112,7 +113,7 @@ enum MCPServer {
         ReadTool(
             name: "get_transcript",
             help: "Get the recent agent conversation of an item, review verdicts included.",
-            parameters: [id, Parameter(name: "limit", type: "integer", help: "Turns, 1 to 500", required: false)]
+            parameters: [sessionID, Parameter(name: "limit", type: "integer", help: "Turns, 1 to 500", required: false)]
         ),
         ReadTool(name: "get_github_thread", help: "Get the description and discussion of an item from GitHub.", parameters: [id]),
         ReadTool(name: "get_next_up", help: "Get the ranked list of items that need action, and the AUTO log.", parameters: []),
@@ -125,6 +126,35 @@ enum MCPServer {
         help: "Change settings. Takes an object of the keys that get_settings returns. The Mac's remote access switches cannot be changed.",
         parameters: [Parameter(name: "changes", type: "object", help: "Keys and their new values", required: true)]
     )
+
+    /// Not a `CommandTool`: a key has no command, and it goes where the web terminal types.
+    private static let sendKeys = ReadTool(
+        name: "send_keys",
+        help: "Press keys in the terminal of a live agent, for example to interrupt it or to pick from a menu. "
+            + "Needs the Mac's switch for prompts.",
+        parameters: [
+            sessionID,
+            list("keys", "Keys in order: escape, enter, tab, shift-tab, up, down, left, right, backspace, space, ctrl-a to ctrl-z, or one character"),
+        ]
+    )
+
+    private static let namedKeys: [String: String] = [
+        "escape": "\u{1b}", "enter": "\r", "tab": "\t", "shift-tab": "\u{1b}[Z", "space": " ",
+        "up": "\u{1b}[A", "down": "\u{1b}[B", "right": "\u{1b}[C", "left": "\u{1b}[D",
+        "backspace": "\u{7f}",
+    ]
+
+    static func bytes(forKey key: String) -> Data? {
+        if key.count == 1 { return Data(key.utf8) }
+
+        let name = key.lowercased()
+        if let sequence = namedKeys[name] { return Data(sequence.utf8) }
+
+        guard name.hasPrefix("ctrl-"), name.utf8.count == 6, let letter = name.utf8.last,
+              (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(letter)
+        else { return nil }
+        return Data([letter & 0x1f])
+    }
 
     private struct RPCError: Error {
         var code: Int
@@ -180,7 +210,7 @@ enum MCPServer {
     private static func toolList() -> [[String: Any]] {
         let all = readTools.map { ($0.name, $0.help, $0.parameters) }
             + commandTools.map { ($0.name, $0.help, $0.parameters) }
-            + [(updateSettings.name, updateSettings.help, updateSettings.parameters)]
+            + [updateSettings, sendKeys].map { ($0.name, $0.help, $0.parameters) }
 
         return all.map { name, help, parameters in
             var properties: [String: Any] = [:]
@@ -220,6 +250,10 @@ enum MCPServer {
                 try require(updateSettings.parameters, in: arguments)
                 return try await apply(arguments["changes"], backend: backend)
             }
+            if name == sendKeys.name {
+                try require(sendKeys.parameters, in: arguments)
+                return try press(arguments["keys"], in: arguments["id"], backend: backend)
+            }
         } catch let failure as ToolFailure {
             return content(failure.message, isError: true)
         }
@@ -236,6 +270,27 @@ enum MCPServer {
 
         if let refusal = await backend.applySettings(patch) {
             return content(refusal, isError: true)
+        }
+        return content("done")
+    }
+
+    @MainActor
+    private static func press(_ keys: Any?, in id: Any?, backend: any GatewayBackend) throws -> [String: Any] {
+        guard backend.remoteAccess.allowPrompts else {
+            throw ToolFailure(message: "Remote prompts are off. Turn them on at the Mac, in Settings, Remote.")
+        }
+        guard let id = id as? String, let keys = keys as? [String], !keys.isEmpty else {
+            throw ToolFailure(message: "id must be a string and keys a list of key names")
+        }
+
+        var input = Data()
+        for key in keys {
+            guard let bytes = bytes(forKey: key) else { throw ToolFailure(message: "unknown key: \(key)") }
+            input.append(bytes)
+        }
+
+        guard backend.terminalInput(input, for: id) else {
+            throw ToolFailure(message: "no live session: \(id)")
         }
         return content("done")
     }

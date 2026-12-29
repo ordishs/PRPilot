@@ -68,6 +68,63 @@ private func call(_ backend: FakeGatewayBackend, _ tool: String, _ arguments: St
     )
 }
 
+@Test func sendKeysTypesRawKeysIntoTheTerminal() async throws {
+    let backend = await makeBackend()
+    await MainActor.run {
+        backend.access = GatewayAccess(allowPrompts: true, allowMCP: true)
+        backend.terminalChunks["coordinator"] = []
+    }
+
+    let reply = try await call(
+        backend, "send_keys",
+        #"{"id":"coordinator","keys":["escape","ctrl-c","Ctrl-Z","down","shift-tab","enter","2","é"]}"#
+    )
+
+    #expect(!reply.isError, "\(reply.text)")
+    let sent = await backend.terminalInputs
+    #expect(sent.map(\.id) == ["coordinator"])
+    #expect(sent.first?.data == Data("\u{1b}\u{03}\u{1a}\u{1b}[B\u{1b}[Z\r2é".utf8))
+}
+
+@Test func sendKeysNeedsThePromptsSwitch() async throws {
+    let backend = await makeBackend()
+    await MainActor.run { backend.terminalChunks["coordinator"] = [] }
+
+    let reply = try await call(backend, "send_keys", #"{"id":"coordinator","keys":["escape"]}"#)
+
+    #expect(reply.isError)
+    #expect(reply.text.contains("prompts"))
+    #expect(await backend.terminalInputs.isEmpty)
+}
+
+@Test func sendKeysSendsNothingWhenOneKeyIsUnknownOrNoSessionIsLive() async throws {
+    let backend = await makeBackend()
+    await MainActor.run {
+        backend.access = GatewayAccess(allowPrompts: true, allowMCP: true)
+        backend.terminalChunks["a"] = []
+    }
+
+    for arguments in [
+        #"{"id":"a","keys":["enter","ctrl-1"]}"#, #"{"id":"a","keys":["ctrl-cc"]}"#, #"{"id":"a","keys":[]}"#,
+        #"{"id":"a","keys":"enter"}"#, #"{"id":"a"}"#, #"{"id":"gone","keys":["enter"]}"#,
+    ] {
+        #expect(try await call(backend, "send_keys", arguments).isError, "\(arguments)")
+    }
+    #expect(await backend.terminalInputs.isEmpty)
+}
+
+@Test func theToolListOffersKeysAndTheCoordinator() async throws {
+    let reply = try await send(await makeBackend(), body: #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+    let tools = reply.result["tools"] as? [[String: Any]] ?? []
+
+    for name in ["send_keys", "send_prompt", "get_transcript"] {
+        let tool = try #require(tools.first { $0["name"] as? String == name })
+        let schema = tool["inputSchema"] as? [String: Any]
+        let id = (schema?["properties"] as? [String: Any])?["id"] as? [String: Any]
+        #expect((id?["description"] as? String)?.contains("coordinator") == true, "\(name)")
+    }
+}
+
 @Test func mcpNeedsTheToken() async throws {
     let reply = try await send(await makeBackend(), headers: [:], body: "{}")
 

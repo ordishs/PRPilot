@@ -111,6 +111,24 @@ private func withTimeout<T: Sendable>(
     await broadcaster.shutdown()
 }
 
+@Test func aNewSubscriberDoesNotHideAChangeFromTheOthers() async throws {
+    let backend = await FakeGatewayBackend()
+    let broadcaster = SnapshotBroadcaster(backend: backend, interval: .milliseconds(300))
+
+    let stream = await broadcaster.subscribe()
+    let iterator = UncheckedBox(stream.makeAsyncIterator())
+    _ = await iterator.next()
+
+    await MainActor.run { backend.login = "changed" }
+    let other = await broadcaster.subscribe()
+
+    let second = try await withTimeout(milliseconds: 3000) { await iterator.next() }
+    #expect(second??.login == "changed")
+
+    withExtendedLifetime(other) {}
+    await broadcaster.shutdown()
+}
+
 @Test func thePollerStopsAfterTheLastSubscriberGoesAway() async throws {
     let backend = await FakeGatewayBackend()
     let broadcaster = SnapshotBroadcaster(backend: backend, interval: .milliseconds(20))

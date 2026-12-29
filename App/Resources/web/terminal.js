@@ -3,6 +3,9 @@ import { html, useEffect, useRef, useState } from '/vendor/preact-htm.mjs'
 import { Terminal } from '/vendor/xterm.mjs'
 import { FitAddon } from '/vendor/addon-fit.mjs'
 import { sendTerminalInput, sendTerminalSize, terminalStreamURL } from '/api.js'
+import { fittingFontSize, inputQueue } from '/terminal-logic.mjs'
+
+const FONT_SIZE = 12
 
 /// The Mac's own terminal already answers what a program asks a terminal. A second answer
 /// from the browser would arrive in the agent's input as typed text.
@@ -41,7 +44,7 @@ export function AgentTerminal({ token, id, onError }) {
     const color = (name) => style.getPropertyValue(name).trim()
     const term = new Terminal({
       fontFamily: 'Menlo, ui-monospace, monospace',
-      fontSize: 12,
+      fontSize: FONT_SIZE,
       scrollback: 5000,
       theme: {
         background: color('--bg'),
@@ -55,63 +58,83 @@ export function AgentTerminal({ token, id, onError }) {
     silenceReplies(term)
     term.open(host.current)
 
-    // One request at a time, so keystrokes arrive in the order they were typed.
-    let pending = []
-    let sending = false
-    const flush = async () => {
-      if (sending || pending.length === 0) return
-      sending = true
-      const bytes = pending
-      pending = []
-      try {
-        await sendTerminalInput(token, id, toBase64(bytes))
-      } catch (error) {
-        onError(String(error.message || error))
-      }
-      sending = false
-      flush()
-    }
-    const type = (bytes) => {
-      pending.push(...bytes)
-      flush()
-    }
+    const type = inputQueue((bytes) => sendTerminalInput(token, id, toBase64(bytes)), onError)
     term.onData((data) => type(new TextEncoder().encode(data)))
     term.onBinary((data) => type(Uint8Array.from(data, (c) => c.charCodeAt(0))))
 
-    // The Mac refuses a resize while one of its windows shows this terminal. The size
-    // event on the stream says what the program really uses.
-    const askForSize = () => {
+    let shown = null
+    const naturalSize = () => {
+      const scaled = term.options.fontSize
+      term.options.fontSize = FONT_SIZE
       const size = fit.proposeDimensions()
-      if (size?.cols && size?.rows) {
-        sendTerminalSize(token, id, size.cols, size.rows).catch((error) =>
-          onError(String(error.message || error))
-        )
+      term.options.fontSize = scaled
+      return size?.cols && size?.rows ? size : null
+    }
+    const shrinkToFit = () => {
+      const natural = naturalSize()
+      if (natural && shown) term.options.fontSize = fittingFontSize(shown, natural, FONT_SIZE)
+    }
+
+    // The Mac refuses a resize while one of its windows shows this terminal. The size
+    // event on the stream says what the program really uses. The Mac does not say when it
+    // lets go of the terminal, so ask again whenever the viewer comes back to this one.
+    const askForSize = () => {
+      const natural = naturalSize()
+      if (!natural || (natural.cols === shown?.cols && natural.rows === shown?.rows)) return
+      sendTerminalSize(token, id, natural.cols, natural.rows).catch((error) =>
+        onError(String(error.message || error))
+      )
+    }
+    const observer = new ResizeObserver(() => {
+      shrinkToFit()
+      askForSize()
+    })
+    observer.observe(host.current)
+    host.current.addEventListener('pointerdown', askForSize)
+    window.addEventListener('focus', askForSize)
+
+    // A browser allows about six connections to one host, and each stream holds one for as
+    // long as it is open. A hidden tab gives its terminal streams back.
+    let source = null
+    let over = false
+    const disconnect = () => {
+      source?.close()
+      source = null
+    }
+    const end = () => {
+      over = true
+      disconnect()
+      setEnded(true)
+    }
+    const connect = () => {
+      if (source || over) return
+      const stream = new EventSource(terminalStreamURL(token, id))
+      source = stream
+      // Every connection replays the buffer, so start from an empty screen.
+      stream.onopen = () => term.reset()
+      stream.addEventListener('size', (event) => {
+        const [cols, rows] = event.data.split('x').map(Number)
+        shown = { cols, rows }
+        term.resize(cols, rows)
+        shrinkToFit()
+      })
+      stream.addEventListener('end', end)
+      stream.onmessage = (event) => {
+        term.write(Uint8Array.from(atob(event.data), (c) => c.charCodeAt(0)))
+      }
+      stream.onerror = () => {
+        if (stream.readyState === EventSource.CLOSED) end()
       }
     }
-    const observer = new ResizeObserver(askForSize)
-    observer.observe(host.current)
-
-    const source = new EventSource(terminalStreamURL(token, id))
-    // Every connection replays the buffer, so start from an empty screen.
-    source.onopen = () => term.reset()
-    source.addEventListener('size', (event) => {
-      const [columns, rows] = event.data.split('x').map(Number)
-      term.resize(columns, rows)
-    })
-    source.addEventListener('end', () => {
-      source.close()
-      setEnded(true)
-    })
-    source.onmessage = (event) => {
-      term.write(Uint8Array.from(atob(event.data), (c) => c.charCodeAt(0)))
-    }
-    source.onerror = () => {
-      if (source.readyState === EventSource.CLOSED) setEnded(true)
-    }
+    const followVisibility = () => (document.hidden ? disconnect() : connect())
+    document.addEventListener('visibilitychange', followVisibility)
+    followVisibility()
 
     return () => {
       observer.disconnect()
-      source.close()
+      window.removeEventListener('focus', askForSize)
+      document.removeEventListener('visibilitychange', followVisibility)
+      disconnect()
       term.dispose()
     }
   }, [token, id])

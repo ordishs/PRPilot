@@ -4,6 +4,7 @@ import CoreImage
 import AppCore
 import GatewayKit
 import PRPilotModels
+import struct PRPilotModels.Settings
 
 struct SettingsView: View {
     @Bindable var model: AppModel
@@ -34,6 +35,20 @@ struct SettingsView: View {
     }
 }
 
+private extension AppModel {
+    /// Stores only what a tab changed since it loaded, because the web, MCP or another tab
+    /// can change a setting while this window is open.
+    @discardableResult
+    func saveChanges(
+        _ edited: Settings,
+        since loaded: Binding<Settings>
+    ) -> Task<Void, Never> {
+        let base = loaded.wrappedValue
+        loaded.wrappedValue = edited
+        return Task { await mutateSettings { $0.apply(editFrom: base, to: edited) } }
+    }
+}
+
 private struct AppearanceSettingsTab: View {
     let model: AppModel
 
@@ -61,15 +76,15 @@ private struct AppearanceSettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
-        updated.appearance = appearance
-        Task { await model.updateSettings(updated) }
+        let chosen = appearance
+        Task { await model.mutateSettings { $0.appearance = chosen } }
     }
 }
 
 private struct DiscoverySettingsTab: View {
     let model: AppModel
 
+    @State private var loaded = Settings.default
     @State private var reviewRows: [QueryRow] = []
     @State private var myPRRows: [QueryRow] = []
     @State private var issueRows: [QueryRow] = []
@@ -133,6 +148,7 @@ private struct DiscoverySettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            loaded = model.settings
             reviewRows = model.settings.reviewRequestQueries.map { QueryRow(text: $0.text, allowUnscoped: $0.allowUnscoped) }
             myPRRows = model.settings.myPRQueries.map { QueryRow(text: $0.text, allowUnscoped: $0.allowUnscoped) }
             issueRows = model.settings.issueQueries.map { QueryRow(text: $0.text, allowUnscoped: $0.allowUnscoped) }
@@ -192,7 +208,7 @@ private struct DiscoverySettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
+        var updated = loaded
         updated.reviewRequestQueries = reviewRows
             .map { DiscoveryQuery(text: $0.text.trimmingCharacters(in: .whitespaces), allowUnscoped: $0.allowUnscoped) }
             .filter { !$0.text.isEmpty }
@@ -210,13 +226,14 @@ private struct DiscoverySettingsTab: View {
         updated.maxLiveAgentSessions = maxLiveAgentSessions
         updated.maxLiveWebViews = maxLiveWebViews
         updated.idleSessionProtectionMinutes = idleSessionProtectionMinutes
-        Task { await model.updateSettings(updated) }
+        model.saveChanges(updated, since: $loaded)
     }
 }
 
 private struct ToolsSettingsTab: View {
     let model: AppModel
 
+    @State private var loaded = Settings.default
     @State private var ghPath: String = ""
     @State private var gitPath: String = ""
 
@@ -232,6 +249,7 @@ private struct ToolsSettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            loaded = model.settings
             ghPath = model.settings.ghPath ?? ""
             gitPath = model.settings.gitPath ?? ""
         }
@@ -240,10 +258,10 @@ private struct ToolsSettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
+        var updated = loaded
         updated.ghPath = ghPath.isEmpty ? nil : ghPath
         updated.gitPath = gitPath.isEmpty ? nil : gitPath
-        Task { await model.updateSettings(updated) }
+        model.saveChanges(updated, since: $loaded)
     }
 }
 
@@ -281,6 +299,7 @@ private func pickFile(into binding: Binding<String>) {
 private struct ClaudeSettingsTab: View {
     let model: AppModel
 
+    @State private var loaded = Settings.default
     @State private var envText: String = ""
     @State private var claudePath: String = ""
     @State private var argsText: String = ""
@@ -400,6 +419,7 @@ private struct ClaudeSettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            loaded = model.settings
             envText = model.settings.claudeEnv
             claudePath = model.settings.claudePath ?? ""
             argsText = model.settings.claudeLaunchArgs
@@ -539,7 +559,7 @@ private struct ClaudeSettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
+        var updated = loaded
         updated.reviewPromptTemplate = reviewPrompt
         updated.issuePromptTemplate = issuePrompt
         updated.claudeEnv = envText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -560,7 +580,7 @@ private struct ClaudeSettingsTab: View {
         updated.agentFailover = agentFailover
         updated.failoverAgent = failoverAgent
         updated.usageWarningPercent = usageWarningPercent
-        Task { await model.updateSettings(updated) }
+        model.saveChanges(updated, since: $loaded)
     }
 }
 
@@ -573,6 +593,7 @@ private struct ClaudeSettingsTab: View {
 private struct CoordinatorSettingsTab: View {
     let model: AppModel
 
+    @State private var loaded = Settings.default
     @State private var auto = false
     @State private var ciFix = ""
     @State private var changesFix = ""
@@ -607,6 +628,7 @@ private struct CoordinatorSettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            loaded = model.settings
             auto = model.settings.coordinatorAuto
             ciFix = model.settings.ciFixPromptTemplate
             changesFix = model.settings.changesFixPromptTemplate
@@ -636,13 +658,13 @@ private struct CoordinatorSettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
+        var updated = loaded
         updated.coordinatorAuto = auto
         updated.ciFixPromptTemplate = ciFix
         updated.changesFixPromptTemplate = changesFix
         updated.conflictFixPromptTemplate = conflictFix
         updated.coordinatorPromptTemplate = coordinatorPrompt
-        Task { await model.updateSettings(updated) }
+        model.saveChanges(updated, since: $loaded)
     }
 }
 
@@ -650,6 +672,7 @@ private struct RemoteSettingsTab: View {
     let model: AppModel
     let reconcileGateway: () -> Void
 
+    @State private var loaded = Settings.default
     @State private var enabled = false
     @State private var port = 8776
     @State private var bindScope: GatewayBindScope = .loopback
@@ -708,19 +731,19 @@ private struct RemoteSettingsTab: View {
             }
 
             Section("Driving the agent") {
-                Toggle("Allow prompts from the phone", isOn: $allowPrompts)
-                Text(allowPrompts
-                     ? "Whoever holds the pairing token can type into a running agent. Your "
-                       + "agents launch with permissions skipped, so that means anything in "
-                       + "your worktrees."
-                     : "The phone can read the conversation but not reply. Turn this on to "
-                       + "answer an agent that is waiting for you.")
+                Toggle("Allow prompts from the web", isOn: $allowPrompts)
+                Text("Lets a web client send prompts and answer an agent's questions. With the "
+                     + "switch below on as well, it can type in the live terminal. Your agents "
+                     + "launch with permissions skipped, so a prompt can do anything in your "
+                     + "worktrees. Without this switch a web client can read the conversation "
+                     + "but not reply.")
                     .font(.caption)
                     .foregroundStyle(allowPrompts ? .orange : .secondary)
 
                 Toggle("Allow git and destructive actions from the web", isOn: $allowControl)
-                Text("Lets a web client rebase, push, discard local changes, create tasks and run "
-                     + "the coordinator.")
+                Text("Lets a web client rebase, push, discard local changes, create tasks, run "
+                     + "next steps and the coordinator, change most settings, and watch the "
+                     + "live terminal.")
                     .font(.caption)
                     .foregroundStyle(allowControl ? .orange : .secondary)
             }
@@ -728,7 +751,9 @@ private struct RemoteSettingsTab: View {
             Section("MCP server") {
                 Toggle("Let AI agents drive PR Pilot over MCP", isOn: $mcpEnabled)
                 Text("An agent with the pairing token can do everything this app can, including "
-                     + "push branches and permanently delete uncommitted work. It needs the gateway.")
+                     + "send prompts, push branches and permanently delete uncommitted work. The two "
+                     + "switches above do not limit it, except that raw terminal keys also need "
+                     + "\"Allow prompts from the web\". It needs the gateway.")
                     .font(.caption)
                     .foregroundStyle(mcpEnabled ? .orange : .secondary)
 
@@ -745,7 +770,8 @@ private struct RemoteSettingsTab: View {
                         copyableMonospaced(proxyTarget)
                     }
                     Text("On the proxy host, `proxy_pass` to that address. Turn buffering off "
-                         + "for `/api/events` or the live stream will appear to hang.")
+                         + "for `/api/events` and `/api/terminal/stream`, or the queue and the "
+                         + "terminal will appear to hang.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -799,6 +825,7 @@ private struct RemoteSettingsTab: View {
                 Button("Regenerate", role: .destructive) {
                     token = GatewayToken.regenerate()
                     revealToken = true
+                    reconcileGateway()
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -807,6 +834,7 @@ private struct RemoteSettingsTab: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            loaded = model.settings
             enabled = model.settings.gatewayEnabled
             port = model.settings.gatewayPort
             bindScope = model.settings.gatewayBindScope
@@ -823,15 +851,16 @@ private struct RemoteSettingsTab: View {
     }
 
     private func commit() {
-        var updated = model.settings
+        var updated = loaded
         updated.gatewayEnabled = enabled
         updated.gatewayPort = max(1024, min(65535, port))
         updated.gatewayBindScope = bindScope
         updated.gatewayAllowPrompts = allowPrompts
         updated.gatewayAllowControl = allowControl
         updated.gatewayMCPEnabled = mcpEnabled
+        let saved = model.saveChanges(updated, since: $loaded)
         Task {
-            await model.updateSettings(updated)
+            await saved.value
             reconcileGateway()
         }
     }

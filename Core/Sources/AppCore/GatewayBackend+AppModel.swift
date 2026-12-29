@@ -32,7 +32,7 @@ extension AppModel: GatewayBackend {
                     issueStatus: gatewayIssueStatus(for: work),
                     ahead: pushability[work.id]?.ahead ?? 0,
                     behind: pushability[work.id]?.behind ?? 0,
-                    localChanges: worktreeLocalChanges[work.id] ?? 0,
+                    localChanges: worktreeLocalChanges[work.id] ?? ownLocalChanges[work.id] ?? 0,
                     activityAt: lastActivity(for: work),
                     detail: gatewayDetail(for: work)
                 )
@@ -51,23 +51,42 @@ extension AppModel: GatewayBackend {
                 failoverAgent: settings.failoverAgent
             ),
             warnings: discoveryWarnings,
-            access: GatewayAccess(
-                allowPrompts: settings.gatewayAllowPrompts,
-                allowControl: settings.gatewayAllowControl,
-                allowMCP: settings.gatewayMCPEnabled
-            ),
+            access: remoteAccess,
             workspace: gatewayWorkspace()
         )
     }
 
+    public var remoteAccess: GatewayAccess {
+        GatewayAccess(
+            allowPrompts: settings.gatewayAllowPrompts,
+            allowControl: settings.gatewayAllowControl,
+            allowMCP: settings.gatewayMCPEnabled
+        )
+    }
+
+    private static let coordinatorID = "coordinator"
+
     public func perform(_ command: GatewayCommand) async -> GatewayCommandResult {
-        let errorBefore = errorMessage
+        let failure = CommandFailure()
+
+        return await CommandFailure.$current.withValue(failure) {
+            await run(command, failure: failure)
+        }
+    }
+
+    private func run(_ command: GatewayCommand, failure: CommandFailure) async -> GatewayCommandResult {
+        var promptsCoordinator = false
+        if case .sendPrompt(Self.coordinatorID, _) = command { promptsCoordinator = true }
+
+        if let id = command.itemID, !promptsCoordinator, item(id) == nil {
+            return rejection("no such item")
+        }
 
         switch command {
         case .answerQuestion(let id, let question, let choices):
-            guard let asked = unansweredQuestions[id]?.first(where: { $0.question == question }),
-                  claudeSessions[id] != nil, !choices.isEmpty
+            guard let asked = unansweredQuestions[id]?.first(where: { $0.question == question }), !choices.isEmpty
             else { return rejection("That question is no longer waiting for an answer.") }
+            guard claudeSessions[id]?.state == .running else { return rejection(noLiveSession(id)) }
             answerUnansweredQuestion(asked, choices: choices, for: id)
 
         case .dismissQuestion(let id, let question):
@@ -77,24 +96,24 @@ extension AppModel: GatewayBackend {
             removeUnansweredQuestion(asked, for: id)
 
         case .markOpened(let id):
-            guard reviews.contains(where: { $0.id == id }) else { return rejection("No such item.") }
             await markReviewOpened(id)
 
         case .setSectionCollapsed(let section, let collapsed):
             guard let kind = GatewaySectionKind(rawValue: section) else {
                 return rejection("No such section.")
             }
-            var updated = settings
-            switch kind {
-            case .myWork: updated.myWorkCollapsed = collapsed
-            case .reviewRequests: updated.reviewsCollapsed = collapsed
-            case .issues: updated.issuesCollapsed = collapsed
+            await mutateSettings {
+                switch kind {
+                case .myWork: $0.myWorkCollapsed = collapsed
+                case .reviewRequests: $0.reviewsCollapsed = collapsed
+                case .issues: $0.issuesCollapsed = collapsed
+                }
             }
-            await updateSettings(updated)
 
         case .restartSession(let id):
             guard let session = claudeSessions[id] else { return rejection("No agent session is running.") }
             session.restart()
+            if let problem = launchProblem(for: id) { return rejection(problem) }
 
         case .refreshAll:
             await refreshAllNow()
@@ -102,6 +121,7 @@ extension AppModel: GatewayBackend {
         case .refreshItem(let id):
             await refreshReviewState(for: id)
             await refreshWorktreeCleanliness(for: id)
+            await refreshPushability(for: id)
 
         case .markAuthorUpdateSeen(let id):
             await markAuthorUpdateSeen(id: id)
@@ -127,11 +147,16 @@ extension AppModel: GatewayBackend {
                 // starts a new session itself.
                 await clearAgentSession(for: id)
             } else {
-                await ensureAgentSession(for: work, forceFresh: false)
+                let launch = await ensureAgentSession(for: work, forceFresh: false)
+                if launch == .alreadyLive, let problem = sessionProblem(for: id) { return rejection(problem) }
             }
+            if isPreparing(id) { return accepted("The session is already starting.") }
+            if let problem = launchProblem(for: id) { return rejection(problem) }
 
         case .clearSession(let id):
             await clearAgentSession(for: id)
+            if isPreparing(id) { return accepted("The session is already starting.") }
+            if let problem = launchProblem(for: id) { return rejection(problem) }
 
         case .clearAgentLimit(let id):
             await clearAgentLimit(for: id)
@@ -144,6 +169,7 @@ extension AppModel: GatewayBackend {
             let movingTo = settings.failoverAgent
 
             guard await handOverToFailoverAgent(for: id) else {
+                if let error = failure.message { return rejection(error) }
                 guard let movingFrom else { return rejection("no such item") }
                 if movingFrom == movingTo {
                     return rejection(
@@ -154,6 +180,10 @@ extension AppModel: GatewayBackend {
                 return rejection("This item has no worktree yet, so there is nothing to hand over.")
             }
 
+            if !isPreparing(id), let problem = launchProblem(for: id) {
+                return rejection("Moved to \(movingTo.displayName), but its session did not start: \(problem)")
+            }
+
             // A silent success left you guessing which agent picked the work up.
             return accepted(
                 "Moved from \(movingFrom?.displayName ?? "the previous agent") to "
@@ -162,10 +192,10 @@ extension AppModel: GatewayBackend {
             )
 
         case .addPR(let url):
-            await addPR(urlString: url)
+            await addPR(urlString: url, select: false)
 
         case .addIssue(let url):
-            await addIssue(urlString: url)
+            await addIssue(urlString: url, select: false)
 
         case .setIssueStatus(let id, let status):
             let resolved = status.flatMap(IssueWorkStatus.init(rawValue:))
@@ -185,9 +215,6 @@ extension AppModel: GatewayBackend {
             if agent != nil, kind == nil {
                 return rejection("unknown agent \(agent ?? "")")
             }
-            guard reviews.contains(where: { $0.id == id }) else {
-                return rejection("no such item")
-            }
             await setAgent(kind, for: id)
 
         case .removeItem(let id, let force):
@@ -198,7 +225,6 @@ extension AppModel: GatewayBackend {
             await removeReview(id: id)
 
         case .markReviewerUpdateSeen(let id):
-            guard item(id) != nil else { return rejection("no such item") }
             await markReviewerUpdateSeen(id: id)
 
         case .rebase(let id):
@@ -208,27 +234,31 @@ extension AppModel: GatewayBackend {
             if let failure = rebaseFailure(id) { return rejection(failure) }
 
         case .continueRebase(let id):
-            guard item(id) != nil, rebaseStates[id] != nil else { return rejection("no rebase in progress") }
+            guard rebaseStates[id] != nil else { return rejection("no rebase in progress") }
             await continueRebase(id: id)
             if let failure = rebaseFailure(id) { return rejection(failure) }
 
         case .abortRebase(let id):
-            guard item(id) != nil, rebaseStates[id] != nil else { return rejection("no rebase in progress") }
+            guard rebaseStates[id] != nil else { return rejection("no rebase in progress") }
             await abortRebase(id: id)
 
         case .push(let id):
-            guard item(id) != nil else { return rejection("no such item") }
+            // The agent commits while its session runs, so the last reading can be hours old.
+            await refreshPushability(for: id)
             guard pushability[id]?.canPush == true else { return rejection("nothing to push") }
-            await push(id: id)
+            if let error = await push(id: id) { return rejection(error) }
 
         case .discardLocalChanges(let id):
-            guard item(id) != nil, (worktreeLocalChanges[id] ?? 0) > 0 else {
-                return rejection("no local changes to discard")
-            }
+            guard let path = item(id)?.worktreePath,
+                  let changes = try? await worktreeOps.localChanges(worktreePath: path), !changes.isEmpty
+            else { return rejection("no local changes to discard") }
             await discardLocalChanges(id: id)
 
         case .createTask(let repo, let branch):
-            await createTask(repoKey: repo, branch: branch)
+            if let id = await createTask(repoKey: repo, branch: branch, select: false),
+               let problem = launchProblem(for: id) {
+                return rejection("The task was created, but its session did not start: \(problem)")
+            }
 
         case .registerClone(let path):
             await registerLocalClone(at: path)
@@ -241,7 +271,7 @@ extension AppModel: GatewayBackend {
 
         case .pruneWorktrees:
             let removed = await pruneOrphanedWorktrees()
-            if errorMessage == errorBefore {
+            if failure.message == nil {
                 return accepted("Removed \(removed) unused worktree\(removed == 1 ? "" : "s").")
             }
 
@@ -249,68 +279,92 @@ extension AppModel: GatewayBackend {
             guard let row = nextUpRows.first(where: { $0.itemID == id }) else {
                 return rejection("no next step for this item")
             }
-            switch await performStep(row.step, row: row, auto: false) {
+            switch await performStep(row.step, row: row, auto: false, select: false) {
             case .done(let message): return accepted(message)
             case .failed(let message): return rejection(message)
             }
 
         case .setAuto(let enabled):
-            var updated = settings
-            updated.coordinatorAuto = enabled
-            await updateSettings(updated)
+            await mutateSettings { $0.coordinatorAuto = enabled }
             await runCoordinatorPass()
 
         case .startCoordinator:
             await startCoordinator()
             if let error = coordinatorError { return rejection(error) }
+            if case .failedToLaunch(let message) = coordinatorSession?.state { return rejection(message) }
 
         case .stopCoordinator:
             stopCoordinator()
 
         case .setSort(let sort):
             guard let mode = SidebarSort(rawValue: sort) else { return rejection("unknown sort \(sort)") }
-            var updated = settings
-            updated.sidebarSort = mode
-            await updateSettings(updated)
+            await mutateSettings { $0.sidebarSort = mode }
 
         case .setHideParked(let enabled):
-            var updated = settings
-            updated.hideParked = enabled
-            await updateSettings(updated)
+            await mutateSettings { $0.hideParked = enabled }
 
         case .sendPrompt(let id, let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return rejection("nothing to send")
             }
-            guard let session = claudeSessions[id] else {
-                return rejection("no live session for this item — start one first")
+            guard let session = terminalSession(id), session.state == .running else {
+                return rejection(noLiveSession(id))
             }
             session.send(prompt: trimmed)
         }
 
         // `AppModel` reports failure by setting `errorMessage` rather than throwing, so the
         // gateway reads it back to decide whether the command actually worked.
-        if let error = errorMessage, error != errorBefore {
+        if let error = failure.message {
             return rejection(error)
         }
         return GatewayCommandResult(status: .accepted, snapshot: snapshot())
     }
 
+    private func noLiveSession(_ id: String) -> String {
+        guard terminalSession(id) == nil else { return "the agent process has exited — restart it first" }
+        return id == Self.coordinatorID
+            ? "the coordinator is not running — start it first"
+            : "no live session for this item — start one first"
+    }
+
+    private func isPreparing(_ id: String) -> Bool {
+        claudeSessions[id] == nil && claudePaneState[id] == .preparingWorktree
+    }
+
+    /// `sessionProblem` right after a launch. An agent that has already finished without an
+    /// error did start.
+    private func launchProblem(for id: String) -> String? {
+        if claudeSessions[id]?.state == .exited(code: 0) { return nil }
+        return sessionProblem(for: id)
+    }
+
     public func transcript(for id: String, limit: Int) -> GatewayTranscript {
-        guard let work = reviews.first(where: { $0.id == id }) else {
-            return .unavailable(itemID: id, note: "no such item")
+        let kind: AgentKind
+        let worktreePath: String
+        let sessionID: String?
+
+        if id == Self.coordinatorID {
+            kind = coordinatorAgent ?? settings.defaultAgent
+            worktreePath = coordinatorDirectory.path
+            sessionID = coordinatorSessionIDs[kind.rawValue]
+        } else {
+            guard let work = item(id) else {
+                return .unavailable(itemID: id, note: "no such item")
+            }
+            guard let path = work.worktreePath else {
+                return .unavailable(itemID: id, note: "no worktree yet — start a session first")
+            }
+            kind = work.effectiveAgent(default: settings.defaultAgent)
+            worktreePath = path
+            sessionID = work.sessionID(for: kind)
         }
 
-        let kind = work.effectiveAgent(default: settings.defaultAgent)
-
-        guard let worktreePath = work.worktreePath else {
-            return .unavailable(itemID: id, note: "no worktree yet — start a session first")
-        }
         guard let url = HandoverNote.transcriptURL(
             for: kind,
             worktreePath: worktreePath,
-            sessionID: work.sessionID(for: kind)
+            sessionID: sessionID
         ) else {
             return .unavailable(itemID: id, note: "\(kind.displayName) has written no transcript for this item yet")
         }
@@ -386,7 +440,13 @@ extension AppModel: GatewayBackend {
         guard let changes = try? await worktreeOps.localChanges(worktreePath: path) else {
             return "The worktree could not be checked for local changes. Remove it at the Mac."
         }
-        return GatewayProjection.removalRefusal(localChanges: changes.count)
+        guard let refusal = GatewayProjection.removalRefusal(localChanges: changes.count) else { return nil }
+
+        // The client offers a forced remove from the count in the snapshot, so the snapshot
+        // that carries this refusal must have it.
+        await refreshWorktreeCleanliness(for: work.id)
+
+        return refusal + " A forced remove deletes them."
     }
 
     func gatewayWorkspace() -> GatewayWorkspace {
@@ -405,6 +465,7 @@ extension AppModel: GatewayBackend {
                 GatewayLogEntry(at: $0.at, itemID: $0.itemID, title: $0.title, action: $0.action, result: $0.result)
             },
             coordinatorRunning: coordinatorSession != nil,
+            coordinatorGeneration: coordinatorSession?.generation ?? 0,
             coordinatorError: coordinatorError,
             repos: registeredRepos.map {
                 GatewayRepo(identity: $0.remoteIdentity, path: $0.localClonePath, defaultBase: $0.defaultBase)
@@ -476,10 +537,10 @@ extension AppModel: GatewayBackend {
         )
     }
 
-    private static let remoteSettings: Set<String> = [
+    static let remoteSettings: Set<String> = [
         "reviewRequestQueries", "myPRQueries", "issueQueries",
         "reviewRequestsEnabled", "myPRsEnabled", "issuesEnabled",
-        "pollIntervalSeconds", "autoLoad", "maxLiveAgentSessions", "maxLiveWebViews",
+        "pollIntervalSeconds", "autoLoad", "maxLiveClaudeSessions", "maxLiveWebViews",
         "idleSessionProtectionMinutes", "ghPath", "gitPath", "claudePath", "claudeLaunchArgs",
         "claudeEnv", "defaultAgent", "piPath", "piLaunchArgs", "piEnv", "codexPath",
         "codexLaunchArgs", "codexEnv", "agentFailover", "failoverAgent", "usageWarningPercent",
@@ -514,7 +575,15 @@ extension AppModel: GatewayBackend {
             return "Only the Mac can change: \(refused.joined(separator: ", "))."
         }
 
+        return await mutateSettings { settings in
+            settings = try Self.merge(patch, into: settings)
+        }
+    }
+
+    private static func merge(_ patch: Data, into settings: Settings) throws -> Settings {
+        let changes = try JSONSerialization.jsonObject(with: patch) as? [String: Any] ?? [:]
         let updated: Settings
+        let stored: [String: Any]
         do {
             let current = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
             var merged = current as? [String: Any] ?? [:]
@@ -525,19 +594,26 @@ extension AppModel: GatewayBackend {
                 Settings.self,
                 from: JSONSerialization.data(withJSONObject: merged)
             )
+            stored = try JSONSerialization.jsonObject(with: JSONEncoder().encode(updated)) as? [String: Any] ?? [:]
         } catch {
-            return "That value does not fit the setting."
+            throw SettingsRefusal(message: "That value does not fit the setting.")
         }
 
-        let errorBefore = errorMessage
-        await updateSettings(updated)
-        if errorMessage != errorBefore { return errorMessage }
-
-        return nil
+        for key in changes.keys.sorted() {
+            guard let range = Settings.allowedRanges[key], let value = stored[key] as? Int else { continue }
+            if !range.contains(value) {
+                throw SettingsRefusal(message: "\(key) must be from \(range.lowerBound) to \(range.upperBound).")
+            }
+        }
+        return updated
     }
 
     private func terminalSession(_ id: String) -> AgentSession? {
-        id == "coordinator" ? coordinatorSession : claudeSessions[id]
+        id == Self.coordinatorID ? coordinatorSession : claudeSessions[id]
+    }
+
+    public func terminalIsRunning(_ id: String) -> Bool {
+        terminalSession(id)?.state == .running
     }
 
     public func terminalOutput(for id: String) -> AsyncStream<Data>? {
@@ -549,7 +625,7 @@ extension AppModel: GatewayBackend {
     }
 
     public func terminalInput(_ data: Data, for id: String) -> Bool {
-        guard let session = terminalSession(id) else { return false }
+        guard let session = terminalSession(id), session.state == .running else { return false }
         session.send(input: data)
         return true
     }
@@ -614,7 +690,8 @@ extension AppModel {
                 GatewayPrepEntry(at: $0.date, message: $0.message)
             },
             board: gatewayBoardCard(for: work),
-            autoLimits: hasAutoLimits(work.id)
+            autoLimits: hasAutoLimits(work.id),
+            terminalGeneration: claudeSessions[work.id]?.generation ?? 0
         )
     }
 

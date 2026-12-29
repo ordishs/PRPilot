@@ -29,7 +29,22 @@ final class FakeGatewayBackend: GatewayBackend {
     private(set) var terminalInputs: [(id: String, data: Data)] = []
     private(set) var terminalResizes: [(id: String, columns: Int, rows: Int)] = []
 
+    private var liveStreams: [String: AsyncStream<Data>] = [:]
+    private(set) var closedTerminals: Set<String> = []
+
+    /// A terminal that stays open until the test finishes it.
+    func openTerminal(_ id: String) -> AsyncStream<Data>.Continuation {
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor [weak self] in _ = self?.closedTerminals.insert(id) }
+        }
+        liveStreams[id] = stream
+        terminalChunks[id] = []
+        return continuation
+    }
+
     func terminalOutput(for id: String) -> AsyncStream<Data>? {
+        if let live = liveStreams[id] { return live }
         guard let chunks = terminalChunks[id] else { return nil }
         return AsyncStream { continuation in
             for chunk in chunks { continuation.yield(chunk) }
@@ -47,12 +62,21 @@ final class FakeGatewayBackend: GatewayBackend {
         return true
     }
 
+    var runningTerminals: Set<String> = []
+
+    func terminalIsRunning(_ id: String) -> Bool { runningTerminals.contains(id) }
+
+    var remoteAccess: GatewayAccess { access }
+
     func terminalResize(columns: Int, rows: Int, for id: String) {
         terminalResizes.append((id: id, columns: columns, rows: rows))
     }
 
+    private(set) var snapshotReads = 0
+
     func snapshot() -> GatewaySnapshot {
-        GatewaySnapshot(
+        snapshotReads += 1
+        return GatewaySnapshot(
             generatedAt: Date(timeIntervalSince1970: 1_789_000_000),
             appVersion: "test",
             login: login,

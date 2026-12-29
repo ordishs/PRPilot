@@ -277,7 +277,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 .coordinator-start { padding: 12px; text-align: center; }
 
 .terminal { display: flex; flex-direction: column; height: 62vh; min-height: 200px; margin-top: 8px; }
-.terminal-host { flex: 1; min-height: 0; overflow: hidden; }
+.terminal-host { flex: 1; min-height: 0; overflow: auto; }
 .terminal-ended { margin-top: 6px; }
 .view-switch { margin-top: 8px; }
 .prep-log { max-height: 200px; overflow-y: auto; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); }
@@ -345,7 +345,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   .pills { flex-wrap: wrap; overflow: visible; }
   .side-chrome { padding-top: 0; }
   .terminal { height: calc(100dvh - 420px); min-height: 320px; }
-  .coordinator .terminal, .preview .terminal { height: auto; min-height: 320px; }
+  .coordinator .terminal { height: auto; min-height: 320px; }
 }
 
 @media (max-width: 899px) {

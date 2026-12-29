@@ -817,8 +817,9 @@ button {
 
 .reply button:disabled { opacity: 0.45; }
 
-/* After the base `.sheet` rule, so it wins: the action sheet sits under the open item,
-   not across the sidebar. */
+/* After the base `.sheet` rule, so it wins: the action sheet sticks to the bottom of the
+   open item's own pane, not across the sidebar or the coordinator. */
 @media (min-width: 900px) {
-  .sheet { left: 380px; }
+  .sheet { position: sticky; margin: 0 -16px; }
+  .sheet-spacer { height: 16px; }
 }

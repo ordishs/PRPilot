@@ -3,6 +3,11 @@ import Hummingbird
 import HTTPTypes
 import NIOCore
 
+private extension HTTPField.Name {
+    /// Tells nginx not to hold a stream back until its buffer fills.
+    static let accelBuffering = HTTPField.Name("X-Accel-Buffering")!
+}
+
 struct GatewayAuthMiddleware: RouterMiddleware {
     typealias Context = BasicRequestContext
 
@@ -88,6 +93,7 @@ public enum GatewayRouter {
                     .contentType: "text/event-stream",
                     .cacheControl: "no-cache",
                     .connection: "keep-alive",
+                    .accelBuffering: "no",
                 ],
                 body: body
             )
@@ -160,28 +166,42 @@ public enum GatewayRouter {
                     "event: size\ndata: \(size.columns)x\(size.rows)\n\n"
                 }
 
-                var shown = initial
-                try await send(sizeEvent(shown))
-                for await chunk in output {
-                    if let size = await backend.terminalSize(for: id), size != shown {
-                        shown = size
-                        try await send(sizeEvent(size))
+                // An idle terminal writes nothing, so a failed write cannot reveal that the
+                // client has gone. Watching the inbound side does.
+                try await request.body.consumeWithCancellationOnInboundClose { _ in
+                    var shown = initial
+                    try await send(sizeEvent(shown))
+                    for await chunk in output {
+                        guard await backend.remoteAccess.allowControl else { return }
+                        if let size = await backend.terminalSize(for: id), size != shown {
+                            shown = size
+                            try await send(sizeEvent(size))
+                        }
+                        try await send("data: \(chunk.base64EncodedString())\n\n")
                     }
-                    try await send("data: \(chunk.base64EncodedString())\n\n")
+                    if await !backend.terminalIsRunning(id) {
+                        try await send("event: end\ndata: \n\n")
+                    }
                 }
-                try await send("event: end\ndata: \n\n")
                 try await writer.finish(nil)
             }
 
             return Response(
                 status: .ok,
-                headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"],
+                headers: [
+                    .contentType: "text/event-stream",
+                    .cacheControl: "no-cache",
+                    .accelBuffering: "no",
+                ],
                 body: body
             )
         }
 
         guarded.post("/terminal/input") { request, _ -> Response in
             try await requireControl(backend)
+            guard await backend.remoteAccess.allowPrompts else {
+                throw HTTPError(.forbidden, message: "remote prompts are off")
+            }
             var request = request
             let body = try await request.collectBody(upTo: 256 * 1024)
 
@@ -228,7 +248,7 @@ public enum GatewayRouter {
         let mcp = router.group("/mcp").add(middleware: GatewayAuthMiddleware(verifier: verifier))
 
         mcp.post { request, _ -> Response in
-            guard await MainActor.run(body: { backend.snapshot().access.allowMCP }) else {
+            guard await backend.remoteAccess.allowMCP else {
                 throw HTTPError(.notFound)
             }
             guard originIsAllowed(request) else { throw HTTPError(.forbidden) }
@@ -282,10 +302,11 @@ public enum GatewayRouter {
         var rows: Int
     }
 
-    /// A terminal is a shell, so it sits behind the same switch as the git commands.
+    /// A terminal is a shell, so it sits behind the same switch as the git commands. Typing
+    /// into one is a prompt as well, so the input route checks both switches.
     @MainActor
     static func requireControl(_ backend: any GatewayBackend) throws {
-        guard backend.snapshot().access.allowControl else {
+        guard backend.remoteAccess.allowControl else {
             throw HTTPError(.forbidden, message: "remote control is off")
         }
     }
@@ -299,18 +320,18 @@ public enum GatewayRouter {
 
     @MainActor
     static func webRefusal(_ command: GatewayCommand, backend: any GatewayBackend) -> GatewayCommandResult? {
-        let snapshot = backend.snapshot()
+        let access = backend.remoteAccess
         let message: String
 
-        if command.requiresControl, !snapshot.access.allowControl {
+        if command.requiresControl, !access.allowControl {
             message = "Remote control is off. Turn it on at the Mac, in Settings, Remote."
-        } else if isPrompt(command), !snapshot.access.allowPrompts {
+        } else if isPrompt(command), !access.allowPrompts {
             message = "Prompting from the phone is off. Turn it on at the Mac, in Settings, Remote."
         } else {
             return nil
         }
 
-        return GatewayCommandResult(status: .rejected, message: message, snapshot: snapshot)
+        return GatewayCommandResult(status: .rejected, message: message, snapshot: backend.snapshot())
     }
 
     /// A browser sends `Origin`; other MCP clients send none. A page from another host must

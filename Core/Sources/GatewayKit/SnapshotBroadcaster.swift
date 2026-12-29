@@ -31,7 +31,11 @@ public actor SnapshotBroadcaster {
         }
 
         let current = await MainActor.run { backend.snapshot() }
-        lastSent = fingerprint(of: current)
+        // Only the first subscriber sets the mark. Moving it for a later one would hide a
+        // change that the others have not been sent.
+        if lastSent == nil {
+            lastSent = fingerprint(of: current)
+        }
         continuation.yield(current)
 
         startPollingIfNeeded()

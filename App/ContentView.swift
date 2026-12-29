@@ -51,9 +51,7 @@ struct ContentView: View {
     }
 
     private func setHideParked(_ hide: Bool) {
-        var updated = model.settings
-        updated.hideParked = hide
-        Task { await model.updateSettings(updated) }
+        Task { await model.mutateSettings { $0.hideParked = hide } }
     }
 
     private var sidebarHeader: some View {
@@ -355,9 +353,7 @@ struct ContentView: View {
         Binding(
             get: { model.settings.sidebarSort },
             set: { newValue in
-                var updated = model.settings
-                updated.sidebarSort = newValue
-                Task { await model.updateSettings(updated) }
+                Task { await model.mutateSettings { $0.sidebarSort = newValue } }
             }
         )
     }
@@ -366,9 +362,7 @@ struct ContentView: View {
         Binding(
             get: { !model.settings.myWorkCollapsed },
             set: { expanded in
-                var updated = model.settings
-                updated.myWorkCollapsed = !expanded
-                Task { await model.updateSettings(updated) }
+                Task { await model.mutateSettings { $0.myWorkCollapsed = !expanded } }
             }
         )
     }
@@ -377,9 +371,7 @@ struct ContentView: View {
         Binding(
             get: { !model.settings.reviewsCollapsed },
             set: { expanded in
-                var updated = model.settings
-                updated.reviewsCollapsed = !expanded
-                Task { await model.updateSettings(updated) }
+                Task { await model.mutateSettings { $0.reviewsCollapsed = !expanded } }
             }
         )
     }
@@ -388,9 +380,7 @@ struct ContentView: View {
         Binding(
             get: { !model.settings.issuesCollapsed },
             set: { expanded in
-                var updated = model.settings
-                updated.issuesCollapsed = !expanded
-                Task { await model.updateSettings(updated) }
+                Task { await model.mutateSettings { $0.issuesCollapsed = !expanded } }
             }
         )
     }

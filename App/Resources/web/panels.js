@@ -3,6 +3,7 @@ import { html, useState, useEffect, useRef } from '/vendor/preact-htm.mjs'
 import { runCommand, sendCommand } from '/api.js'
 import { flatten, findItem } from '/listing.mjs'
 import { boardCards } from '/board.mjs'
+import { readStored, writeStored } from '/storage.mjs'
 import { TrailSwitcher, ageLabel, dateLabel, trailTabLabel } from '/trail.mjs'
 import { AgentTerminal } from '/terminal.js'
 
@@ -27,7 +28,7 @@ export function StatusDot({ agent }) {
 const numbered = (item) => (item.number != null ? `#${item.number} · ${item.title}` : item.title)
 
 function loadNumber(key, fallback) {
-  const stored = Number(localStorage.getItem(key))
+  const stored = Number(readStored(key))
   return stored > 0 ? stored : fallback
 }
 
@@ -59,7 +60,7 @@ export function Board({ snapshot, onPreview, onOpen }) {
 
   const resize = (key, width) => {
     const next = { ...widths, [key]: width && Math.min(700, Math.max(150, width)) }
-    localStorage.setItem(COLUMNS_KEY, JSON.stringify(next))
+    writeStored(COLUMNS_KEY, JSON.stringify(next))
     setWidths(next)
   }
 
@@ -88,13 +89,24 @@ export function Board({ snapshot, onPreview, onOpen }) {
   `
 }
 
+const DOUBLE_CLICK_MS = 300
+
 function Card({ item, onPreview, onOpen }) {
   const { board, wantsAttention } = item.detail
+  const timer = useRef(null)
+  useEffect(() => () => clearTimeout(timer.current), [])
+
+  // The preview covers the card, so it waits until a second click can no longer come.
+  const click = (event) => {
+    clearTimeout(timer.current)
+    if (event.detail > 1) return
+    timer.current = setTimeout(() => onPreview(item.id), event.detail === 0 ? 0 : DOUBLE_CLICK_MS)
+  }
 
   return html`
     <button
       class=${`card-tile${wantsAttention ? ' attention' : ''}${item.isDisabled ? ' dim' : ''}`}
-      onClick=${() => onPreview(item.id)}
+      onClick=${click}
       onDblClick=${() => onOpen(item.id)}
     >
       <div class="tile-head"><span class="tile-title">${numbered(item)}</span><${StatusDot} agent=${item.agent} /></div>
@@ -109,7 +121,7 @@ function Card({ item, onPreview, onOpen }) {
   `
 }
 
-function NextUpRow({ row, item, token, control, onJump, onError }) {
+function NextUpRow({ row, item, token, control, onJump, onError, onOutcome }) {
   const [running, setRunning] = useState(false)
   const [outcome, setOutcome] = useState(null)
 
@@ -119,7 +131,9 @@ function NextUpRow({ row, item, token, control, onJump, onError }) {
     try {
       const result = await sendCommand(token, { type: 'runStep', id: row.id })
       const failed = result.status === 'rejected'
-      setOutcome({ failed, text: result.message || (failed ? 'The Mac refused that.' : 'Done.') })
+      const next = { failed, text: result.message || (failed ? 'The Mac refused that.' : 'Done.') }
+      setOutcome(next)
+      onOutcome?.(next)
       if (row.step === 'startFix' || row.step === 'startReview') {
         await runCommand(token, { type: 'setPane', id: row.id, pane: 'claude' }, { onError })
       }
@@ -147,7 +161,7 @@ function NextUpRow({ row, item, token, control, onJump, onError }) {
 
 const PANEL_KEY = 'prpilot.coordinatorPanelWidth'
 
-export function CoordinatorPanel({ snapshot, token, onClose, onJump, onError }) {
+export function CoordinatorPanel({ snapshot, token, onClose, onJump, onError, onOutcome }) {
   const [width, setWidth] = useState(() => loadNumber(PANEL_KEY, 360))
   const [showLog, setShowLog] = useState(false)
   const { workspace } = snapshot
@@ -156,7 +170,7 @@ export function CoordinatorPanel({ snapshot, token, onClose, onJump, onError }) 
 
   const resize = (start, delta) => {
     const next = Math.min(700, Math.max(280, start - delta))
-    localStorage.setItem(PANEL_KEY, String(next))
+    writeStored(PANEL_KEY, String(next))
     setWidth(next)
   }
 
@@ -174,7 +188,7 @@ export function CoordinatorPanel({ snapshot, token, onClose, onJump, onError }) 
       <div class="next-up">
         ${workspace.nextUp.length === 0 && html`<p class="hint">Nothing needs you right now.</p>`}
         ${workspace.nextUp.map(
-          (row) => html`<${NextUpRow} key=${row.id} row=${row} item=${findItem(snapshot, row.id)} token=${token} control=${control} onJump=${onJump} onError=${onError} />`
+          (row) => html`<${NextUpRow} key=${row.id} row=${row} item=${findItem(snapshot, row.id)} token=${token} control=${control} onJump=${onJump} onError=${onError} onOutcome=${onOutcome} />`
         )}
       </div>
       <div class="auto-log">
@@ -197,7 +211,7 @@ export function CoordinatorPanel({ snapshot, token, onClose, onJump, onError }) 
             html`<button onClick=${() => runCommand(token, { type: 'stopCoordinator' }, report)}>Stop</button>`}
         </header>
         ${workspace.coordinatorRunning && control
-          ? html`<${AgentTerminal} token=${token} id="coordinator" onError=${onError} />`
+          ? html`<${AgentTerminal} key=${workspace.coordinatorGeneration} token=${token} id="coordinator" onError=${onError} />`
           : html`<div class="coordinator-start">
               ${workspace.coordinatorRunning
                 ? html`<p class="hint">Running on the Mac. Turn on remote control there to see its terminal.</p>`
@@ -247,16 +261,16 @@ export function RecentList({ snapshot, openID, onJump }) {
 export function SwitcherOverlay({ snapshot, onJump }) {
   const switcher = useRef(new TrailSwitcher())
   const held = useRef(null)
-  const latest = useRef(snapshot)
+  const latest = useRef(null)
   const [, redraw] = useState(0)
-  latest.current = snapshot
+  latest.current = { snapshot, onJump }
 
   useEffect(() => {
     const feed = (key) => {
-      const trail = recentItems(latest.current).map((entry) => entry.item.id)
+      const trail = recentItems(latest.current.snapshot).map((entry) => entry.item.id)
       const chosen = switcher.current.handle(key, trail)
       redraw((n) => n + 1)
-      if (chosen) onJump(chosen)
+      if (chosen) latest.current.onJump(chosen)
     }
     const down = (event) => {
       const chord = (event.ctrlKey && event.key === 'Tab') || (event.altKey && event.code === 'Backquote')

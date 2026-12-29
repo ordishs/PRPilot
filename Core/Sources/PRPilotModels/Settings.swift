@@ -380,6 +380,35 @@ public struct Settings: Codable, Sendable, Equatable {
         }
     }
 
+    /// What the steppers on the Mac allow, by stored key. A remote caller has no stepper.
+    public static let allowedRanges: [String: ClosedRange<Int>] = [
+        "pollIntervalSeconds": 30...3600,
+        "maxLiveClaudeSessions": 1...20,
+        "maxLiveWebViews": 1...30,
+        "idleSessionProtectionMinutes": 1...240,
+        "usageWarningPercent": 50...99,
+    ]
+
+    /// Takes over only the fields an editor changed. A settings form holds every field from
+    /// the moment it opened, and writing them all back would undo a change made elsewhere.
+    public mutating func apply(editFrom base: Settings, to edited: Settings) {
+        guard let before = base.fields, let after = edited.fields, var merged = fields else { return }
+
+        for key in Set(before.keys).union(after.keys) where before[key] != after[key] {
+            merged[key] = after[key]
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: merged),
+              let updated = try? JSONDecoder().decode(Settings.self, from: data)
+        else { return }
+        self = updated
+    }
+
+    private var fields: [String: NSObject]? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: NSObject]
+    }
+
     public static let defaultReviewPromptTemplate = "/review {url}"
     public static let defaultIssuePromptTemplate = "/start-issue {number}"
 

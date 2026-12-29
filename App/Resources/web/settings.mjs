@@ -42,7 +42,7 @@ export const SETTINGS_TABS = [
       section(
         'Resource limits',
         [
-          stepper('maxLiveAgentSessions', '{} live Claude sessions', 1, 20),
+          stepper('maxLiveClaudeSessions', '{} live Claude sessions', 1, 20),
           stepper('maxLiveWebViews', '{} live GitHub pages', 1, 30),
           stepper('idleSessionProtectionMinutes', 'Treat a quiet session as mid-turn for {} minutes', 1, 240, 5),
         ],

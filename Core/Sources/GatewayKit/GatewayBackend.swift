@@ -8,6 +8,9 @@ import Foundation
 @MainActor
 public protocol GatewayBackend: AnyObject, Sendable {
     func snapshot() -> GatewaySnapshot
+    /// The access switches alone. A route checks them on every keystroke, and a snapshot
+    /// projects the whole queue.
+    var remoteAccess: GatewayAccess { get }
     func perform(_ command: GatewayCommand) async -> GatewayCommandResult
     /// The recent conversation for one item. Separate from the snapshot because a
     /// transcript is far larger than the queue and is only wanted for the open item.
@@ -17,6 +20,10 @@ public protocol GatewayBackend: AnyObject, Sendable {
     /// The live terminal of one item, or of the coordinator. Nil when no session runs.
     func terminalOutput(for id: String) -> AsyncStream<Data>?
     func terminalSize(for id: String) -> GatewayTerminalSize?
+    /// Whether a program runs in the terminal. An output stream that ends while one does was
+    /// cut short, so the client may connect again.
+    func terminalIsRunning(_ id: String) -> Bool
+    /// False when no program runs to read the input.
     func terminalInput(_ data: Data, for id: String) -> Bool
     func terminalResize(columns: Int, rows: Int, for id: String)
     /// Every setting as JSON, for a remote settings screen.

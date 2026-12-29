@@ -68,6 +68,65 @@ import Foundation
     #expect(snapshot.login == "ordishs")
 }
 
+@Test @MainActor func aNewTokenOnTheSamePortLocksTheOldOneOut() async throws {
+    let port = 18_779
+    let backend = FakeGatewayBackend()
+    backend.access = GatewayAccess(allowPrompts: true, allowControl: true)
+    let terminal = backend.openTerminal("live")
+    defer { terminal.finish() }
+    let old = GatewayService(backend: backend, port: port, token: "old", appVersion: "live")
+    old.start()
+    try await Task.sleep(for: .milliseconds(400))
+
+    var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/terminal/stream?id=live")!)
+    request.setValue("Bearer old", forHTTPHeaderField: "Authorization")
+    let (stream, response) = try await URLSession.shared.bytes(for: request)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+
+    let new = GatewayService(backend: backend, port: port, token: "new", appVersion: "live")
+    new.start(after: old.stop())
+    defer { new.stop() }
+
+    var status = 0
+    let deadline = Date().addingTimeInterval(10)
+    while status != 200, Date() < deadline {
+        status = (try? await get("http://127.0.0.1:\(port)/api/snapshot", token: "new").status) ?? 0
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    #expect(status == 200)
+    #expect(try await get("http://127.0.0.1:\(port)/api/snapshot", token: "old").status == 401)
+    withExtendedLifetime(stream) {}
+}
+
+@Test @MainActor func aClientThatGoesAwayReleasesAnIdleTerminal() async throws {
+    let port = 18_780
+    let backend = FakeGatewayBackend()
+    backend.access = GatewayAccess(allowPrompts: true, allowControl: true)
+    let terminal = backend.openTerminal("idle")
+    let service = GatewayService(backend: backend, port: port, token: "t", appVersion: "live")
+    service.start()
+    defer {
+        service.stop()
+        terminal.finish()
+    }
+    try await Task.sleep(for: .milliseconds(400))
+
+    var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/terminal/stream?id=idle")!)
+    request.setValue("Bearer t", forHTTPHeaderField: "Authorization")
+    let session = URLSession(configuration: .ephemeral)
+    let (_, response) = try await session.bytes(for: request)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+    #expect(backend.closedTerminals.isEmpty)
+    session.invalidateAndCancel()
+
+    let deadline = Date().addingTimeInterval(5)
+    while backend.closedTerminals.isEmpty, Date() < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(backend.closedTerminals == ["idle"])
+}
+
 private func get(_ urlString: String, token: String?) async throws -> (status: Int, body: Data) {
     var request = URLRequest(url: URL(string: urlString)!)
     if let token {

@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private var quitWindow: NSWindow?
     private var gateway: GatewayService?
+    private var endingGateway: Task<Void, Never>?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // SwiftTerm forces context.setShouldSmoothFonts(true), which applies macOS
@@ -41,28 +42,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     /// Starts or stops the gateway to match Settings. Called once the model has loaded and
-    /// again whenever the user changes the toggle or the port.
+    /// again whenever the user changes the toggle, the port or the pairing token.
     func reconcileGateway(model: AppModel) {
-        let wanted = model.settings.gatewayEnabled
-        let host = TailnetAddress.bindAddress(for: model.settings.gatewayBindScope)
-        let addressChanged = gateway?.port != model.settings.gatewayPort || gateway?.host != host
-
-        if wanted, gateway == nil || addressChanged {
-            gateway?.stop()
-            let service = GatewayService(
-                backend: model,
-                host: host,
-                port: model.settings.gatewayPort,
-                token: GatewayToken.loadOrCreate(),
-                appVersion: Self.shortVersion,
-                webRoot: Self.bundledWebRoot()
-            )
-            service.start()
-            gateway = service
-        } else if !wanted, gateway != nil {
-            gateway?.stop()
-            gateway = nil
+        guard model.settings.gatewayEnabled else {
+            stopGateway()
+            return
         }
+
+        let host = TailnetAddress.bindAddress(for: model.settings.gatewayBindScope)
+        let port = model.settings.gatewayPort
+        let token = GatewayToken.loadOrCreate()
+
+        if let gateway, gateway.host == host, gateway.port == port, gateway.token == token { return }
+
+        stopGateway()
+        let service = GatewayService(
+            backend: model,
+            host: host,
+            port: port,
+            token: token,
+            appVersion: Self.shortVersion,
+            webRoot: Self.bundledWebRoot()
+        )
+        service.start(after: endingGateway)
+        gateway = service
+    }
+
+    /// Keeps the run that is ending, because a gateway turned off and on again needs its port.
+    private func stopGateway() {
+        guard let gateway else { return }
+
+        endingGateway = gateway.stop()
+        self.gateway = nil
     }
 
     /// Where a reverse proxy should point, shown in Settings. Nil when the gateway is off.

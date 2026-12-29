@@ -57,6 +57,23 @@ public enum GatewayCommand: Codable, Sendable, Hashable {
         }
     }
 
+    /// The item the command acts on, or nil for a command that names none.
+    public var itemID: String? {
+        switch self {
+        case .refreshItem(let id), .markAuthorUpdateSeen(let id), .markReviewerUpdateSeen(let id),
+             .clearWaiting(let id), .setPane(let id, _), .startSession(let id, _), .clearSession(let id),
+             .clearAgentLimit(let id), .handOver(let id), .setIssueStatus(let id, _), .setLabel(let id, _),
+             .setDisabled(let id, _), .setAgent(let id, _), .removeItem(let id, _), .sendPrompt(let id, _),
+             .rebase(let id), .continueRebase(let id), .abortRebase(let id), .push(let id),
+             .discardLocalChanges(let id), .runStep(let id), .answerQuestion(let id, _, _),
+             .dismissQuestion(let id, _), .markOpened(let id), .restartSession(let id):
+            return id
+        case .refreshAll, .addPR, .addIssue, .createTask, .registerClone, .removeRepo, .pruneWorktrees,
+             .setAuto, .startCoordinator, .stopCoordinator, .setSort, .setHideParked, .setSectionCollapsed:
+            return nil
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case type, id, url, pane, status, label, disabled, forceFresh, text, agent
         case force, repo, branch, path, enabled, sort, question, choices, section

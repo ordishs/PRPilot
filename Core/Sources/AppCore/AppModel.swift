@@ -29,6 +29,19 @@ public enum ClaudePaneState: Sendable, Equatable {
     case sessionLive
 }
 
+/// The error one remote command left behind. Each command carries its own, so an error from
+/// before it, or from other work at the same moment, never decides its result.
+@MainActor
+final class CommandFailure {
+    @TaskLocal static var current: CommandFailure?
+    var message: String?
+}
+
+/// A settings change that was turned down, as opposed to one that could not be stored.
+struct SettingsRefusal: Error {
+    let message: String
+}
+
 @MainActor
 @Observable
 public final class AppModel {
@@ -41,7 +54,9 @@ public final class AppModel {
     public private(set) var autoLog: [AutoLogEntry] = []
     public private(set) var coordinatorSession: AgentSession?
     public private(set) var coordinatorError: String?
-    private var coordinatorSessionIDs: [String: String] = [:]
+    /// The agent the coordinator last started with. The default can change while it runs.
+    private(set) var coordinatorAgent: AgentKind?
+    private(set) var coordinatorSessionIDs: [String: String] = [:]
     private var needsCauseBaseline = false
     private var prStatusFetchedAt: [String: Date] = [:]
     private var autoActedAt: [String: Date] = [:]
@@ -51,7 +66,9 @@ public final class AppModel {
     var lastStepPrompt: [String: String] = [:]
     var promptReadyTimeoutSeconds: TimeInterval = 30
     var promptSettleSeconds: TimeInterval = 1.5
-    public private(set) var errorMessage: String?
+    public private(set) var errorMessage: String? {
+        didSet { CommandFailure.current?.message = errorMessage }
+    }
     public private(set) var isAdding = false
     public private(set) var diffStates: [String: DiffLoadState] = [:]
     public private(set) var registeredRepos: [RegisteredRepo] = []
@@ -104,6 +121,9 @@ public final class AppModel {
     /// Local changes found in each item's worktree, by item id. Only recorded for review
     /// items: an editable worktree is the user's own branch, where edits are the point.
     public private(set) var worktreeLocalChanges: [String: Int] = [:]
+    /// The same count for the worktrees `worktreeLocalChanges` leaves out. Only a remote
+    /// client reads it, because it cannot look at the disk before it deletes a worktree.
+    private(set) var ownLocalChanges: [String: Int] = [:]
     public private(set) var currentLogin: String?
     public private(set) var settings: Settings = .default
     public private(set) var discoveryWarnings: [String] = []
@@ -130,6 +150,8 @@ public final class AppModel {
     private var limitMessageForSession: [String: String] = [:]
     /// Tail of the serialised item-edit chain. See `enqueueItemEdit`.
     private var pendingItemEdits: Task<Void, Never>?
+    /// Tail of the serialised settings writes. See `mutateSettings`.
+    private var pendingSettingsWrite: Task<String?, Never>?
     /// Latest allowance reading per session, ahead of what is persisted on the item.
     private var agentUsage: [String: AgentUsage] = [:]
     /// Sessions already warned about the current window, so one crossing fires one alert.
@@ -252,12 +274,16 @@ public final class AppModel {
             await self.discoverNow()
             await self.refreshReviewStates()
             while !Task.isCancelled {
-                let intervalNs = UInt64(self.settings.pollIntervalSeconds) * 1_000_000_000
-                try? await Task.sleep(nanoseconds: intervalNs)
+                try? await Task.sleep(nanoseconds: Self.pollIntervalNanoseconds(self.settings.pollIntervalSeconds))
                 await self.discoverNow()
                 await self.refreshReviewStates()
             }
         }
+    }
+
+    /// Clamps, because a stored value out of range would trap here on every launch.
+    static func pollIntervalNanoseconds(_ seconds: Int) -> UInt64 {
+        UInt64(min(max(seconds, 30), 3600)) * 1_000_000_000
     }
 
     func discoverNow() async {
@@ -535,7 +561,9 @@ public final class AppModel {
         reviews = await store.allItems()
     }
 
-    public func addPR(urlString: String) async {
+    /// `select` is false for a remote caller, whose work must not move the Mac window away
+    /// from what its user is typing in.
+    public func addPR(urlString: String, select: Bool = true) async {
         isAdding = true
         defer { isAdding = false }
         do {
@@ -543,7 +571,7 @@ public final class AppModel {
             let review = try await client.fetchReview(for: ref)
             try await store.upsertItem(review)
             reviews = await store.allItems()
-            selection = review.id
+            if select { selection = review.id }
             errorMessage = nil
             prefetch(for: review)
             autoLoadIfEnabled(review)
@@ -552,7 +580,7 @@ public final class AppModel {
         }
     }
 
-    public func addIssue(urlString: String) async {
+    public func addIssue(urlString: String, select: Bool = true) async {
         isAdding = true
         defer { isAdding = false }
         do {
@@ -560,7 +588,7 @@ public final class AppModel {
             let item = try await client.fetchIssue(for: loc)
             try await store.upsertItem(item)
             reviews = await store.allItems()
-            selection = item.id
+            if select { selection = item.id }
             errorMessage = nil
             prefetch(for: item)
             webPreloadHandler?(item)
@@ -578,19 +606,21 @@ public final class AppModel {
         registeredRepos.first { $0.remoteIdentity == repoKey }?.defaultBase
     }
 
-    public func createTask(repoKey: String, branch: String) async {
+    /// Returns the id of the new task, or nil when there is none.
+    @discardableResult
+    public func createTask(repoKey: String, branch: String, select: Bool = true) async -> String? {
         let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBranch.isEmpty else {
             errorMessage = "Branch name is required."
-            return
+            return nil
         }
         guard BranchName.isValid(trimmedBranch) else {
             errorMessage = "“\(trimmedBranch)” is not a valid branch name (no spaces or ~^:?*[\\, no .. or leading/trailing / or .)."
-            return
+            return nil
         }
         guard registeredRepos.contains(where: { $0.remoteIdentity == repoKey }) else {
             errorMessage = "Pick a registered repository."
-            return
+            return nil
         }
         let base = registeredDefaultBase(for: repoKey) ?? "main"
         let task = WorkItem(
@@ -606,11 +636,13 @@ public final class AppModel {
         do {
             try await store.upsertItem(task)
             reviews = await store.allItems()
-            selection = task.id
+            if select { selection = task.id }
             errorMessage = nil
             await ensureAgentSession(for: task)
+            return task.id
         } catch {
             errorMessage = String(describing: error)
+            return nil
         }
     }
 
@@ -1287,6 +1319,7 @@ public final class AppModel {
         rebaseStates.removeValue(forKey: id)
         pushability.removeValue(forKey: id)
         worktreeLocalChanges.removeValue(forKey: id)
+        ownLocalChanges.removeValue(forKey: id)
         lastRefreshedAt.removeValue(forKey: id)
         lastEventAt.removeValue(forKey: id)
         lastVerdictSnippet.removeValue(forKey: id)
@@ -1523,6 +1556,7 @@ public final class AppModel {
         rebaseStates.removeAll()
         pushability.removeAll()
         worktreeLocalChanges.removeAll()
+        ownLocalChanges.removeAll()
         lastEventAt.removeAll()
         lastVerdictSnippet.removeAll()
         lastEventWasTurnCompletion.removeAll()
@@ -1933,17 +1967,24 @@ public final class AppModel {
     }
 
     /// Counts the local changes in a review worktree, so the sidebar can flag one that cannot
-    /// be fast-forwarded. Editable items are skipped: their worktree is the user's own branch.
+    /// be fast-forwarded. Editable items are counted apart: their worktree is the user's own
+    /// branch, so the sidebar does not flag it.
     public func refreshWorktreeCleanliness(for id: String) async {
         guard let review = reviews.first(where: { $0.id == id }) else { return }
-        guard review.category(myLogin: currentLogin) == .reviewRequest,
-              let worktreePath = review.worktreePath,
+        guard let worktreePath = review.worktreePath,
               FileManager.default.fileExists(atPath: worktreePath)
         else {
             worktreeLocalChanges.removeValue(forKey: id)
+            ownLocalChanges.removeValue(forKey: id)
             return
         }
         guard let changes = try? await worktreeOps.localChanges(worktreePath: worktreePath) else { return }
+        guard review.category(myLogin: currentLogin) == .reviewRequest else {
+            worktreeLocalChanges.removeValue(forKey: id)
+            ownLocalChanges[id] = changes.count
+            return
+        }
+        ownLocalChanges.removeValue(forKey: id)
         if changes.isEmpty {
             worktreeLocalChanges.removeValue(forKey: id)
         } else {
@@ -1958,7 +1999,7 @@ public final class AppModel {
               let worktreePath = review.worktreePath else { return }
         do {
             try await worktreeOps.discardLocalChanges(worktreePath: worktreePath)
-            if let number = review.number {
+            if let number = review.number, review.category(myLogin: currentLogin) == .reviewRequest {
                 _ = try? await worktreeOps.refreshWorktree(
                     clonePath: registeredClonePath(for: review) ?? worktreePath,
                     worktreePath: worktreePath,
@@ -2225,16 +2266,21 @@ public final class AppModel {
         await refreshPushability(for: id)
     }
 
-    public func push(id: String) async {
+    /// Returns why the push failed, or nil.
+    @discardableResult
+    public func push(id: String) async -> String? {
         guard let item = reviews.first(where: { $0.id == id }),
-              let worktreePath = item.worktreePath, let branch = item.headBranch else { return }
+              let worktreePath = item.worktreePath, let branch = item.headBranch else { return nil }
         let force = pushability[id]?.needsForce ?? false
+        var failure: String?
         do {
             try await worktreeOps.push(worktreePath: worktreePath, remoteName: "origin", branch: branch, force: force)
         } catch {
-            errorMessage = String(describing: error)
+            failure = String(describing: error)
+            errorMessage = failure
         }
         await refreshPushability(for: id)
+        return failure
     }
 
     public func refreshPushability(for id: String) async {
@@ -2609,6 +2655,7 @@ public final class AppModel {
 
         session.applyAppearance(isDark: terminalIsDark)
         coordinatorSession = session
+        coordinatorAgent = kind
         session.start()
     }
 
@@ -2623,7 +2670,7 @@ public final class AppModel {
 
     /// Runs one step from the next-up table. The panel buttons and AUTO both call it. No case
     /// here merges a PR or posts to GitHub; the step type has none.
-    public func performStep(_ step: NextUpStep, row: NextUpRow, auto: Bool) async -> StepResult {
+    public func performStep(_ step: NextUpStep, row: NextUpRow, auto: Bool, select: Bool = true) async -> StepResult {
         guard let item = reviews.first(where: { $0.id == row.itemID }) else { return .failed("Ticket not found") }
 
         switch step {
@@ -2642,7 +2689,7 @@ public final class AppModel {
 
         case .continueWork:
             await setPane(.claude, for: item.id)
-            jump(to: item.id)
+            if select { jump(to: item.id) }
             await markReviewOpened(item.id)
 
             return .done("Opened the agent tab")
@@ -2652,7 +2699,7 @@ public final class AppModel {
                 await setPane(.github, for: item.id)
             }
 
-            jump(to: item.id)
+            if select { jump(to: item.id) }
             await markReviewOpened(item.id)
 
             return .done("Opened the ticket")
@@ -2728,6 +2775,20 @@ public final class AppModel {
         return true
     }
 
+    /// Why the agent of an item is not running, or nil when it is.
+    func sessionProblem(for id: String) -> String? {
+        if reviews.first(where: { $0.id == id })?.disabled == true {
+            return "This item is disabled. Enable it first."
+        }
+        guard let session = claudeSessions[id] else { return sessionFailure(for: id) }
+
+        switch session.state {
+        case .starting, .running: return nil
+        case .exited: return "The agent process has exited. Restart the session."
+        case .failedToLaunch(let message): return message
+        }
+    }
+
     private func sessionFailure(for id: String) -> String {
         switch claudePaneState[id] {
         case .worktreeFailed(let message), .claudeUnavailable(let message): return message
@@ -2758,7 +2819,9 @@ public final class AppModel {
             return .done("Rebased; nothing to push")
         }
 
-        await push(id: item.id)
+        if let failure = await push(id: item.id) {
+            return .failed("Rebased, but the push failed: \(failure)")
+        }
 
         return .done("Rebased and pushed")
     }
@@ -2892,12 +2955,36 @@ public final class AppModel {
     }
 
     public func setDiffMode(_ mode: DiffMode) async {
-        var updated = settings
-        updated.diffMode = mode
-        await updateSettings(updated)
+        await mutateSettings { $0.diffMode = mode }
     }
 
     public func updateSettings(_ newSettings: Settings) async {
+        await mutateSettings { $0 = newSettings }
+    }
+
+    /// Changes the settings as they stand when its turn comes, so two writes that overlap
+    /// both survive. Returns why the change was not kept, or nil when it was.
+    @discardableResult
+    public func mutateSettings(_ change: @escaping @MainActor (inout Settings) throws -> Void) async -> String? {
+        let previous = pendingSettingsWrite
+        let write = Task { @MainActor () -> String? in
+            _ = await previous?.value
+            var updated = self.settings
+            do {
+                try change(&updated)
+            } catch let refusal as SettingsRefusal {
+                return refusal.message
+            } catch {
+                return String(describing: error)
+            }
+            return await self.storeSettings(updated)
+        }
+        pendingSettingsWrite = write
+        return await write.value
+    }
+
+    private func storeSettings(_ newSettings: Settings) async -> String? {
+        let controlTurnedOff = settings.gatewayAllowControl && !newSettings.gatewayAllowControl
         let queriesChanged = settings.reviewRequestQueries != newSettings.reviewRequestQueries
             || settings.myPRQueries != newSettings.myPRQueries
             || settings.reviewRequestsEnabled != newSettings.reviewRequestsEnabled
@@ -2907,11 +2994,16 @@ public final class AppModel {
             settings = newSettings
         } catch {
             errorMessage = String(describing: error)
-            return
+            return errorMessage
+        }
+        if controlTurnedOff {
+            for session in claudeSessions.values { session.endOutput() }
+            coordinatorSession?.endOutput()
         }
         if queriesChanged {
             Task { await self.discoverNow() }
         }
+        return nil
     }
 }
 

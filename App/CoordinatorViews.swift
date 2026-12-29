@@ -96,10 +96,8 @@ struct CoordinatorPanel: View {
         Binding(
             get: { model.settings.coordinatorAuto },
             set: { newValue in
-                var updated = model.settings
-                updated.coordinatorAuto = newValue
                 Task {
-                    await model.updateSettings(updated)
+                    await model.mutateSettings { $0.coordinatorAuto = newValue }
                     await model.runCoordinatorPass()
                 }
             }

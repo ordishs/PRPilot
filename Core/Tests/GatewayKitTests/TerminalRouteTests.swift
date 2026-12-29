@@ -11,7 +11,7 @@ private let auth: HTTPFields = [.authorization: "Bearer t"]
 @MainActor
 private func backend(control: Bool = true) -> FakeGatewayBackend {
     let backend = FakeGatewayBackend()
-    backend.access = GatewayAccess(allowControl: control)
+    backend.access = GatewayAccess(allowPrompts: control, allowControl: control)
     backend.terminalChunks = ["a#1": [Data("hello".utf8)]]
     return backend
 }
@@ -135,4 +135,101 @@ private func app(_ backend: FakeGatewayBackend) async -> some ApplicationProtoco
     }
 
     #expect(await fake.terminalResizes.map { "\($0.columns)x\($0.rows)" } == ["90x30"])
+}
+
+@Test func typingDoesNotProjectTheQueue() async throws {
+    let fake = await backend()
+    let application = await app(fake)
+
+    try await application.test(.router) { client in
+        try await client.execute(
+            uri: "/api/terminal/input", method: .post, headers: auth,
+            body: ByteBuffer(string: #"{"id":"a#1","data":"aGkN"}"#)
+        ) { response in
+            #expect(response.status == .noContent)
+        }
+    }
+
+    #expect(await fake.terminalInputs.count == 1)
+    #expect(await fake.snapshotReads == 0)
+}
+
+@Test func aStreamCutShortWhileTheProgramRunsDoesNotSayItEnded() async throws {
+    let fake = await backend()
+    await MainActor.run { fake.runningTerminals = ["a#1"] }
+    let application = await app(fake)
+
+    try await application.test(.router) { client in
+        try await client.execute(uri: "/api/terminal/stream?id=a%231", method: .get, headers: auth) { response in
+            let text = String(buffer: response.body)
+            #expect(text.contains("data: "))
+            #expect(!text.contains("event: end"))
+        }
+    }
+}
+
+@Test func typingNeedsBothControlAndPrompts() async throws {
+    let fake = await backend()
+
+    for access in [GatewayAccess(allowControl: true), GatewayAccess(allowPrompts: true)] {
+        await MainActor.run { fake.access = access }
+        let application = await app(fake)
+
+        try await application.test(.router) { client in
+            try await client.execute(
+                uri: "/api/terminal/input", method: .post, headers: auth,
+                body: ByteBuffer(string: #"{"id":"a#1","data":"aGkN"}"#)
+            ) { response in
+                #expect(response.status == .forbidden)
+            }
+        }
+    }
+
+    #expect(await fake.terminalInputs.isEmpty)
+}
+
+@Test func anOpenTerminalStreamStopsWhenTheMacTurnsControlOff() async throws {
+    let fake = await backend()
+    let terminal = await fake.openTerminal("live")
+    let application = await app(fake)
+
+    try await application.test(.router) { client in
+        async let body = client.execute(uri: "/api/terminal/stream?id=live", method: .get, headers: auth) { response in
+            String(buffer: response.body)
+        }
+        terminal.yield(Data("before".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        await MainActor.run { fake.access = GatewayAccess() }
+        terminal.yield(Data("after".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        terminal.finish()
+
+        let text = try await body
+        #expect(text.contains(Data("before".utf8).base64EncodedString()))
+        #expect(!text.contains(Data("after".utf8).base64EncodedString()))
+    }
+}
+
+@Test func aProxyIsToldNotToBufferTheStreams() async throws {
+    let fake = await backend()
+    let broadcaster = SnapshotBroadcaster(backend: fake)
+    let application = await Application(
+        router: GatewayRouter.make(
+            backend: fake, verifier: BearerTokenVerifier(token: "t"),
+            ledger: CommandLedger(capacity: 8), appVersion: "test", broadcaster: broadcaster
+        )
+    )
+    let name = try #require(HTTPField.Name("X-Accel-Buffering"))
+
+    try await application.test(.router) { client in
+        try await client.execute(uri: "/api/terminal/stream?id=a%231", method: .get, headers: auth) { response in
+            #expect(response.headers[name] == "no")
+        }
+        async let events = client.execute(uri: "/api/events", method: .get, headers: auth) { response in
+            response.headers[name]
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        await broadcaster.shutdown()
+        #expect(try await events == "no")
+    }
 }

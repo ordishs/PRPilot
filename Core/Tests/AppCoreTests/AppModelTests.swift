@@ -192,7 +192,10 @@ private actor StubWorktreeOps: WorktreeManaging {
     func rebaseAbort(worktreePath: String) async throws { abortedRebases += 1 }
     func push(worktreePath: String, remoteName: String, branch: String, force: Bool) async throws {
         recordedPushCalls.append((remoteName: remoteName, branch: branch, force: force))
+        if let pushError { throw pushError }
     }
+    var pushError: WorktreeError?
+    func set(pushError: WorktreeError?) { self.pushError = pushError }
     func aheadBehind(worktreePath: String, upstream: String) async throws -> (ahead: Int, behind: Int) {
         if shouldThrowAheadBehind.contains(upstream) {
             throw WorktreeError.gitFailed(arguments: ["rev-list"], exitCode: 128, message: "no such upstream")
@@ -7229,4 +7232,401 @@ private func projected(_ model: AppModel) throws -> GatewayItem {
     #expect(await subject.applySettings(Data(#"{"pollIntervalSeconds":"soon"}"#.utf8)) != nil)
     #expect(await subject.applySettings(Data("[]".utf8)) != nil)
     #expect(subject.settings.pollIntervalSeconds == Settings.default.pollIntervalSeconds)
+}
+
+// MARK: - Remote commands tell the truth
+
+/// Stays alive until it is terminated, and echoes what it is sent.
+private func livingAgent() throws -> String {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("agent-\(UUID().uuidString).sh")
+    try Data("#!/bin/sh\nexec cat\n".utf8).write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    return url.path
+}
+
+@MainActor private func remoteModel(
+    seed: [WorkItem],
+    ops: StubWorktreeOps = StubWorktreeOps(),
+    provider: StubWorktreeProvider? = nil,
+    agent: String = "/usr/bin/true",
+    url: URL = tempStoreURL()
+) async throws -> AppModel {
+    // An agent exits at once when its directory is missing, so the default one is real.
+    let provider = try provider ?? StubWorktreeProvider(
+        result: WorktreeReady(clonePath: "/tmp/clone", worktreePath: temporaryWorktree(), remoteName: "origin")
+    )
+    let store = try ReviewStore(fileURL: url)
+    var settings = Settings.default
+    settings.managedRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("remote-\(UUID().uuidString)", isDirectory: true).path
+    settings.reviewRequestsEnabled = false
+    settings.myPRsEnabled = false
+    settings.issuesEnabled = false
+    try await store.updateSettings(settings)
+    for item in seed { try await store.upsertItem(item) }
+    let model = AppModel(
+        store: store, client: stubClient(), diffLoader: StubDiffLoader(), worktreeProvider: provider,
+        cloneRegistrar: StubRegistrar(), worktreeOps: ops, claudePath: agent,
+        notificationPoster: StubNotificationPoster()
+    )
+    await model.load()
+    model.setCurrentLoginForTesting("me")
+    return model
+}
+
+private func waitUntil(_ seconds: TimeInterval = 5, _ condition: @MainActor () async -> Bool) async {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !(await condition()), Date() < deadline {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+@Test @MainActor func aSettingOutsideTheRangeOfTheMacStepperIsRefused() async throws {
+    let model = try await remoteModel(seed: [])
+    let before = model.settings
+
+    for patch in [
+        #"{"pollIntervalSeconds":-1}"#, #"{"pollIntervalSeconds":0}"#, #"{"pollIntervalSeconds":20000000000}"#,
+        #"{"maxLiveClaudeSessions":0}"#, #"{"maxLiveClaudeSessions":21}"#,
+        #"{"maxLiveWebViews":0}"#, #"{"maxLiveWebViews":31}"#,
+        #"{"idleSessionProtectionMinutes":0}"#, #"{"idleSessionProtectionMinutes":241}"#,
+        #"{"usageWarningPercent":49}"#, #"{"usageWarningPercent":100}"#,
+    ] {
+        #expect(await model.applySettings(Data(patch.utf8))?.contains("must be from") == true, "\(patch)")
+    }
+
+    #expect(model.settings == before)
+}
+
+@Test @MainActor func theLiveSessionLimitCanBeReadAndChangedUnderTheSameName() async throws {
+    let model = try await remoteModel(seed: [])
+
+    let refusal = await model.applySettings(Data(#"{"maxLiveClaudeSessions":2}"#.utf8))
+    let document = try JSONSerialization.jsonObject(with: model.settingsDocument()) as? [String: Any]
+
+    #expect(refusal == nil)
+    #expect(model.settings.maxLiveAgentSessions == 2)
+    #expect((document?["settings"] as? [String: Any])?["maxLiveClaudeSessions"] as? Int == 2)
+}
+
+@Test @MainActor func everyRemoteSettingIsAStoredKey() throws {
+    var settings = Settings.default
+    settings.ghPath = "/a"
+    settings.gitPath = "/a"
+    settings.claudePath = "/a"
+    settings.piPath = "/a"
+    settings.codexPath = "/a"
+    let stored = try #require(
+        JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any]
+    )
+
+    #expect(AppModel.remoteSettings.subtracting(stored.keys).isEmpty)
+    #expect(Set(Settings.allowedRanges.keys).isSubset(of: AppModel.remoteSettings))
+}
+
+@Test @MainActor func aStoredPollIntervalOutOfRangeDoesNotTrap() {
+    #expect(AppModel.pollIntervalNanoseconds(-1) == 30_000_000_000)
+    #expect(AppModel.pollIntervalNanoseconds(120) == 120_000_000_000)
+    #expect(AppModel.pollIntervalNanoseconds(.max) == 3_600_000_000_000)
+}
+
+@Test @MainActor func turningControlOffEndsTheOpenTerminalStreams() async throws {
+    let item = editableItem()
+    let model = try await remoteModel(seed: [item], agent: try livingAgent())
+    defer { model.terminateAllAgentSessions() }
+    await model.mutateSettings { $0.gatewayAllowControl = true }
+    await model.ensureAgentSession(for: item)
+    let stream = try #require(model.terminalOutput(for: item.id))
+    let drained = Task { for await _ in stream {}; return true }
+
+    await model.mutateSettings { $0.gatewayAllowControl = false }
+
+    let ended = await withTaskGroup(of: Bool.self) { group in
+        group.addTask { await drained.value }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(5))
+            return false
+        }
+        let first = await group.next() ?? false
+        group.cancelAll()
+        drained.cancel()
+        return first
+    }
+    #expect(ended)
+    #expect(model.terminalIsRunning(item.id))
+}
+
+@Test @MainActor func aRestartedTerminalHasANewGenerationInTheSnapshot() async throws {
+    let item = editableItem()
+    let model = try await remoteModel(seed: [item], agent: try livingAgent())
+    defer { model.terminateAllAgentSessions() }
+    func generation() -> Int? { model.snapshot().sections.flatMap(\.items).first?.detail.terminalGeneration }
+    #expect(generation() == 0)
+    #expect(model.snapshot().workspace.coordinatorGeneration == 0)
+
+    #expect(await model.perform(.startSession(id: item.id, forceFresh: false)).status == .accepted)
+    let first = generation()
+    #expect(first != 0)
+    #expect(await model.perform(.restartSession(id: item.id)).status == .accepted)
+    let second = generation()
+    #expect(second != first)
+    #expect(await model.perform(.clearSession(id: item.id)).status == .accepted)
+    #expect(generation() != second)
+    #expect(generation() != 0)
+
+    #expect(await model.perform(.startCoordinator).status == .accepted)
+    let coordinator = model.snapshot().workspace.coordinatorGeneration
+    #expect(coordinator != 0)
+    #expect(await model.perform(.stopCoordinator).status == .accepted)
+    #expect(await model.perform(.startCoordinator).status == .accepted)
+    #expect(![0, coordinator].contains(model.snapshot().workspace.coordinatorGeneration))
+}
+
+@Test @MainActor func aSettingNameTheAppDoesNotStoreIsRefused() async throws {
+    let model = try await remoteModel(seed: [])
+
+    #expect(await model.applySettings(Data(#"{"maxLiveAgentSessions":2}"#.utf8)) != nil)
+}
+
+@Test @MainActor func aCommandThatFailsTwiceIsRejectedTwice() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    await ops.set(currentBranchResult: "feat/x")
+    await ops.set(aheadBehindDefaultResult: (1, 0))
+    await ops.set(pushError: .gitFailed(arguments: ["push"], exitCode: 1, message: "protected branch"))
+    let model = try await remoteModel(seed: [item], ops: ops)
+
+    for attempt in 1...2 {
+        let task = await model.perform(.createTask(repo: "github.com/no/repo", branch: "feat/y"))
+        #expect(task.status == .rejected, "createTask \(attempt)")
+    }
+    for attempt in 1...2 {
+        let push = await model.perform(.push(id: item.id))
+        #expect(push.status == .rejected, "push \(attempt)")
+        #expect(push.message?.contains("protected branch") == true)
+    }
+}
+
+@Test @MainActor func anErrorFromBeforeACommandDoesNotRejectIt() async throws {
+    let item = editableItem()
+    let model = try await remoteModel(seed: [item])
+    await model.createTask(repoKey: "github.com/no/repo", branch: "feat/y")
+    #expect(model.errorMessage != nil)
+
+    #expect(await model.perform(.setLabel(id: item.id, label: "x")).status == .accepted)
+}
+
+@Test @MainActor func aSessionThatDoesNotStartIsARejectedCommand() async throws {
+    let item = editableItem()
+    var provider = StubWorktreeProvider()
+    provider.shouldThrow = true
+    let model = try await remoteModel(seed: [item], provider: provider)
+    let url = tempStoreURL()
+    let store = try ReviewStore(fileURL: url)
+    try await store.upsert(RegisteredRepo(remoteIdentity: "github.com/o/r", localClonePath: "/tmp/clone", defaultBase: "main"))
+    let withRepo = try await remoteModel(seed: [], provider: provider, url: url)
+
+    let start = await model.perform(.startSession(id: item.id, forceFresh: false))
+    let fresh = await model.perform(.startSession(id: item.id, forceFresh: true))
+    let clear = await model.perform(.clearSession(id: item.id))
+    let task = await withRepo.perform(.createTask(repo: "github.com/o/r", branch: "feat/new"))
+
+    for result in [start, fresh, clear, task] {
+        #expect(result.status == .rejected)
+        #expect(result.message?.contains("stub failure") == true)
+    }
+    #expect(withRepo.reviews.count == 1)
+}
+
+@Test @MainActor func startingADisabledItemSaysThatItIsDisabled() async throws {
+    var item = editableItem()
+    item.disabled = true
+    let model = try await remoteModel(seed: [item])
+
+    let result = await model.perform(.startSession(id: item.id, forceFresh: false))
+
+    #expect(result.status == .rejected)
+    #expect(result.message?.contains("disabled") == true)
+}
+
+@Test @MainActor func inputToAnExitedAgentIsRefused() async throws {
+    let item = editableItem()
+    let model = try await remoteModel(seed: [item])
+    await model.ensureAgentSession(for: item)
+    let session = try #require(model.claudeSessions[item.id])
+    await waitUntil { if case .exited = session.state { return true } else { return false } }
+
+    #expect(await model.perform(.sendPrompt(id: item.id, text: "hello")).status == .rejected)
+    #expect(await model.perform(.startSession(id: item.id, forceFresh: false)).status == .rejected)
+    #expect(model.terminalInput(Data("x".utf8), for: item.id) == false)
+}
+
+@Test @MainActor func aPromptReachesALivingAgent() async throws {
+    let item = editableItem()
+    let model = try await remoteModel(seed: [item], agent: try livingAgent())
+    defer { model.terminateAllAgentSessions() }
+    await model.ensureAgentSession(for: item)
+
+    #expect(await model.perform(.sendPrompt(id: item.id, text: "hello")).status == .accepted)
+    #expect(model.terminalInput(Data([0x1b]), for: item.id))
+}
+
+@Test @MainActor func settingsWritesThatOverlapAllSurvive() async throws {
+    let model = try await remoteModel(seed: [])
+
+    async let first = model.applySettings(Data(#"{"pollIntervalSeconds":300}"#.utf8))
+    async let second = model.applySettings(Data(#"{"usageWarningPercent":60}"#.utf8))
+    async let sort = model.perform(.setSort(sort: "byAuthor"))
+    async let parked = model.perform(.setHideParked(enabled: true))
+    async let section = model.perform(.setSectionCollapsed(section: "issues", enabled: true))
+    _ = await (first, second, sort, parked, section)
+
+    #expect(model.settings.pollIntervalSeconds == 300)
+    #expect(model.settings.usageWarningPercent == 60)
+    #expect(model.settings.sidebarSort == .byAuthor)
+    #expect(model.settings.hideParked)
+    #expect(model.settings.issuesCollapsed)
+}
+
+@Test @MainActor func yourOwnDirtyWorktreeCanBeDiscardedRemotely() async throws {
+    let item = editableItem(worktreePath: try temporaryWorktree())
+    let ops = StubWorktreeOps()
+    await ops.set(localChangesResult: ["a.swift", "b.swift"])
+    let model = try await remoteModel(seed: [item], ops: ops)
+
+    let refused = await model.perform(.removeItem(id: item.id, force: false))
+    let discarded = await model.perform(.discardLocalChanges(id: item.id))
+
+    #expect(refused.status == .rejected)
+    #expect(refused.snapshot.sections.flatMap(\.items).first?.localChanges == 2)
+    #expect(model.worktreeLocalChanges[item.id] == nil)
+    #expect(discarded.status == .accepted)
+    #expect(discarded.snapshot.sections.flatMap(\.items).first?.localChanges == 0)
+    #expect(await ops.discardedPaths.count == 1)
+}
+
+@Test @MainActor func discardingInYourOwnPRNeverResetsTheBranchToThePRHead() async throws {
+    var item = myPR(71)
+    item.worktreePath = try temporaryWorktree()
+    let ops = StubWorktreeOps()
+    await ops.set(localChangesResult: ["a.swift"])
+    let model = try await remoteModel(seed: [item], ops: ops)
+
+    #expect(await model.perform(.discardLocalChanges(id: item.id)).status == .accepted)
+
+    #expect(await ops.discardedPaths.count == 1)
+    #expect(await ops.refreshedWorktrees.isEmpty)
+}
+
+@Test @MainActor func refreshingAnItemCountsTheChangesInYourOwnWorktree() async throws {
+    let item = editableItem(worktreePath: try temporaryWorktree())
+    let ops = StubWorktreeOps()
+    let model = try await remoteModel(seed: [item], ops: ops)
+    await ops.set(localChangesResult: ["a.swift"])
+    await ops.set(currentBranchResult: "feat/x")
+    await ops.set(aheadBehindDefaultResult: (1, 0))
+
+    let result = await model.perform(.refreshItem(id: item.id))
+    let projected = result.snapshot.sections.flatMap(\.items).first
+
+    #expect(projected?.localChanges == 1)
+    #expect(projected?.detail.canPush == true)
+}
+
+@Test @MainActor func everyCommandForAnUnknownItemIsRefused() async throws {
+    let model = try await remoteModel(seed: [])
+
+    for command in [
+        GatewayCommand.refreshItem(id: "x"), .markAuthorUpdateSeen(id: "x"), .markReviewerUpdateSeen(id: "x"),
+        .clearWaiting(id: "x"), .setPane(id: "x", pane: "github"), .startSession(id: "x", forceFresh: true),
+        .clearSession(id: "x"), .clearAgentLimit(id: "x"), .handOver(id: "x"),
+        .setIssueStatus(id: "x", status: nil), .setLabel(id: "x", label: "l"),
+        .setDisabled(id: "x", disabled: true), .setAgent(id: "x", agent: nil), .removeItem(id: "x"),
+        .sendPrompt(id: "x", text: "t"), .rebase(id: "x"), .continueRebase(id: "x"), .abortRebase(id: "x"),
+        .push(id: "x"), .discardLocalChanges(id: "x"), .runStep(id: "x"),
+        .answerQuestion(id: "x", question: "q", choices: ["c"]), .dismissQuestion(id: "x", question: "q"),
+        .markOpened(id: "x"), .restartSession(id: "x"),
+    ] {
+        let result = await model.perform(command)
+
+        #expect(result.status == .rejected, "\(command)")
+        #expect(result.message == "no such item", "\(command)")
+    }
+}
+
+@Test @MainActor func aRemotePushSeesCommitsMadeAfterTheSessionStarted() async throws {
+    let item = editableItem()
+    let ops = StubWorktreeOps()
+    await ops.set(currentBranchResult: "feat/x")
+    let model = try await remoteModel(seed: [item], ops: ops)
+    await model.refreshPushability(for: item.id)
+    await ops.set(aheadBehindDefaultResult: (2, 1))
+
+    let result = await model.perform(.push(id: item.id))
+
+    #expect(result.status == .accepted)
+    #expect(await ops.recordedPushCalls.map(\.force) == [true])
+}
+
+@Test @MainActor func aStepWhosePushFailsIsAFailedStep() async throws {
+    let item = withWorktree(myPR(70))
+    let ops = StubWorktreeOps()
+    await ops.set(currentBranchResult: "mine-70")
+    await ops.set(aheadBehindDefaultResult: (1, 0))
+    await ops.set(pushError: .gitFailed(arguments: ["push"], exitCode: 1, message: "remote refused"))
+    let model = try await remoteModel(seed: [item], ops: ops)
+
+    let result = await model.performStep(.rebase, row: rowFor(item, .behind, step: .rebase), auto: false)
+
+    guard case .failed(let message) = result else {
+        Issue.record("expected a failure, got \(result)")
+        return
+    }
+    #expect(message.contains("remote refused"))
+}
+
+@Test @MainActor func aRemoteCommandLeavesTheSelectionOfTheMacAlone() async throws {
+    let url = tempStoreURL()
+    let store = try ReviewStore(fileURL: url)
+    try await store.upsert(RegisteredRepo(remoteIdentity: "github.com/o/r", localClonePath: "/tmp/clone", defaultBase: "main"))
+    let mine = editableItem()
+    var issue = editableItem(headBranch: "feat/other")
+    issue.lastOpenedAt = Date(timeIntervalSince1970: 1)
+    let model = try await remoteModel(seed: [mine, issue], url: url)
+    model.selection = mine.id
+
+    let task = await model.perform(.createTask(repo: "github.com/o/r", branch: "feat/new"))
+    #expect(task.status == .accepted)
+    #expect(model.reviews.count == 3)
+    #expect(model.selection == mine.id)
+
+    model.recomputeNextUp()
+    for row in model.nextUpRows where row.itemID != mine.id && [.continueWork, .open].contains(row.step) {
+        #expect(await model.perform(.runStep(id: row.itemID)).status == .accepted)
+        #expect(model.selection == mine.id)
+    }
+}
+
+@Test @MainActor func aRemoteCallerCanPromptAndReadTheCoordinator() async throws {
+    let model = try await remoteModel(seed: [], agent: try livingAgent())
+    let directory = model.coordinatorDirectory.path
+    let transcripts = AgentTranscriptPath.directoryURL(for: .claudeCode, worktreePath: directory)
+    defer {
+        model.terminateAllAgentSessions()
+        try? FileManager.default.removeItem(at: transcripts)
+    }
+
+    #expect(await model.perform(.sendPrompt(id: "coordinator", text: "hi")).status == .rejected)
+    #expect(await model.perform(.startCoordinator).status == .accepted)
+    #expect(await model.perform(.sendPrompt(id: "coordinator", text: "hi")).status == .accepted)
+
+    try FileManager.default.createDirectory(at: transcripts, withIntermediateDirectories: true)
+    let sessionID = (model.coordinatorSession?.spec.arguments ?? []).drop { $0 != "--session-id" }.dropFirst().first
+    let line = #"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"what is next"}}"#
+    try Data((line + "\n").utf8).write(to: transcripts.appendingPathComponent("\(sessionID ?? "none").jsonl"))
+
+    let transcript = model.transcript(for: "coordinator", limit: 10)
+
+    #expect(transcript.available, "\(transcript.note ?? "")")
+    #expect(transcript.turns.map(\.text) == ["what is next"])
 }

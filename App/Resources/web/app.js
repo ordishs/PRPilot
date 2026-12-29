@@ -28,7 +28,9 @@ import {
   agentOptions,
   itemActions,
   rebaseActions,
+  removesOpenItem,
 } from '/detail.mjs'
+import { readStored, writeStored } from '/storage.mjs'
 import { sendCommand, runCommand, fetchTranscript, fetchThread } from '/api.js'
 import { dateLabel } from '/trail.mjs'
 import { AgentTerminal } from '/terminal.js'
@@ -662,41 +664,39 @@ function RebaseBanner({ rebase, actions, onAction }) {
   `
 }
 
-function Questions({ item, token, report }) {
+function Question({ item, question, token, report }) {
   const [selected, setSelected] = useState([])
 
-  return item.detail.questions.map((question) => {
-    const answer = (choices) =>
-      runCommand(token, { type: 'answerQuestion', id: item.id, question: question.question, choices }, report)
-    const pick = (label) => {
-      if (!question.multiSelect) return answer([label])
-      setSelected((current) =>
-        current.includes(label) ? current.filter((l) => l !== label) : [...current, label]
-      )
-    }
+  const answer = (choices) =>
+    runCommand(token, { type: 'answerQuestion', id: item.id, question: question.question, choices }, report)
+  const pick = (label) => {
+    if (!question.multiSelect) return answer([label])
+    setSelected((current) =>
+      current.includes(label) ? current.filter((l) => l !== label) : [...current, label]
+    )
+  }
 
-    return html`
-      <div key=${question.question} class="question">
-        <div class="question-head">
-          <div>
-            <div class="row-meta">The agent asked this before it stopped</div>
-            <strong>${question.question}</strong>
-          </div>
-          <button
-            title="Hide these options and answer in the terminal instead"
-            onClick=${() => runCommand(token, { type: 'dismissQuestion', id: item.id, question: question.question }, report)}
-          >Dismiss</button>
+  return html`
+    <div class="question">
+      <div class="question-head">
+        <div>
+          <div class="row-meta">The agent asked this before it stopped</div>
+          <strong>${question.question}</strong>
         </div>
-        <div class="options">
-          ${question.options.map(
-            (option) => html`<button key=${option.label} title=${option.detail} class=${selected.includes(option.label) ? 'on' : ''} onClick=${() => pick(option.label)}>${option.label}</button>`
-          )}
-        </div>
-        ${question.multiSelect &&
-          html`<button disabled=${selected.length === 0} onClick=${() => answer(selected)}>Send answer</button>`}
+        <button
+          title="Hide these options and answer in the terminal instead"
+          onClick=${() => runCommand(token, { type: 'dismissQuestion', id: item.id, question: question.question }, report)}
+        >Dismiss</button>
       </div>
-    `
-  })
+      <div class="options">
+        ${question.options.map(
+          (option) => html`<button key=${option.label} title=${option.detail} class=${selected.includes(option.label) ? 'on' : ''} onClick=${() => pick(option.label)}>${option.label}</button>`
+        )}
+      </div>
+      ${question.multiSelect &&
+        html`<button disabled=${selected.length === 0} onClick=${() => answer(selected)}>Send answer</button>`}
+    </div>
+  `
 }
 
 function PrepLog({ entries }) {
@@ -745,7 +745,9 @@ function AgentPane({ item, snapshot, token, onError, report, busy, run }) {
 
   return html`
     ${detail.autoLimits && html`<div class="auto-limits">🔒 AUTO limits</div>`}
-    <${Questions} item=${item} token=${token} report=${report} />
+    ${detail.questions.map(
+      (question) => html`<${Question} key=${question.question} item=${item} question=${question} token=${token} report=${report} />`
+    )}
     ${exited &&
       html`<div class="banner">
         ${item.agent.kind} exited
@@ -757,7 +759,7 @@ function AgentPane({ item, snapshot, token, onError, report, busy, run }) {
         <button class=${asText ? 'on' : ''} onClick=${() => setAsText(true)}>Conversation</button>
       </div>`}
     ${control && !asText
-      ? html`<${AgentTerminal} key=${`${item.id}-${detail.agentKey}`} token=${token} id=${item.id} onError=${onError} />`
+      ? html`<${AgentTerminal} key=${`${item.id}-${detail.agentKey}-${detail.terminalGeneration}`} token=${token} id=${item.id} onError=${onError} />`
       : html`<${Conversation} item=${item} token=${token} onError=${onError} />`}
   `
 }
@@ -1055,7 +1057,7 @@ function Toolbar({ snapshot, view, onView, sort, onSort, openID, onJump, coordin
 function App() {
   const [token, setToken] = useState(loadToken)
   const wide = useWide()
-  const [view, setViewState] = useState(() => localStorage.getItem(VIEW_KEY) || 'list')
+  const [view, setViewState] = useState(() => readStored(VIEW_KEY) || 'list')
   const [coordinatorOpen, setCoordinatorOpen] = useState(false)
   const [previewID, setPreviewID] = useState(null)
   const [sheet, setSheet] = useState(null)
@@ -1096,7 +1098,7 @@ function App() {
   const send = (command) => runCommand(token, command, report)
 
   const setView = (next) => {
-    localStorage.setItem(VIEW_KEY, next)
+    writeStored(VIEW_KEY, next)
     setViewState(next)
   }
 
@@ -1112,6 +1114,8 @@ function App() {
   }
   const jump = (id) => {
     setPreviewID(null)
+    // On a phone the panel covers the whole window, the opened item included.
+    if (!wide) setCoordinatorOpen(false)
     setView('list')
     select(id)
   }
@@ -1134,8 +1138,8 @@ function App() {
         setSheet('clones')
         return
       }
-      const typing = event.target.closest?.('input, textarea, select, .terminal')
-      if (!wide || typing || !open || (event.key !== 'Delete' && event.key !== 'Backspace')) return
+      const typing = Boolean(event.target.closest?.('input, textarea, select, .terminal'))
+      if (!removesOpenItem(event.key, { wide, view, open, previewID, sheet, menu, typing })) return
       const remove = itemActions(snapshot, open).find((entry) => entry.key === 'remove')
       runEntry(remove, { token, ...report })
     }
@@ -1257,6 +1261,7 @@ function App() {
           onClose=${() => setCoordinatorOpen(false)}
           onJump=${jump}
           onError=${setError}
+          onOutcome=${wide ? null : ({ failed, text }) => (failed ? setError(text) : setNotice(text))}
         />`}
       </div>
       ${preview &&

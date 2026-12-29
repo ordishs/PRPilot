@@ -5,7 +5,9 @@ import { readFileSync } from 'node:fs'
 import { TrailSwitcher, ageLabel, dateLabel, trailTabLabel } from '../App/Resources/web/trail.mjs'
 import { boardCards } from '../App/Resources/web/board.mjs'
 import { SETTINGS_TABS, settingKeys, isScoped } from '../App/Resources/web/settings.mjs'
-import { itemActions, rebaseActions } from '../App/Resources/web/detail.mjs'
+import { itemActions, rebaseActions, removesOpenItem } from '../App/Resources/web/detail.mjs'
+import { readStored, writeStored } from '../App/Resources/web/storage.mjs'
+import { INPUT_CHUNK, fittingFontSize, inputQueue } from '../App/Resources/web/terminal-logic.mjs'
 
 const trail = ['a', 'b', 'c']
 
@@ -180,6 +182,124 @@ test('a paused rebase offers resolve, continue and abort', () => {
 
   assert.deepEqual(keys(rebaseActions({ access: { allowControl: true } }, item)), ['resolve', 'continue', 'abort'])
   assert.deepEqual(rebaseActions({ access: { allowControl: false } }, item), [])
+})
+
+test('the remove dialog names the item', () => {
+  const access = { allowControl: true }
+  const confirm = (extra) =>
+    itemActions({ listing, access }, menuItem({}, { title: 'Fix the parser', ...extra })).find((e) => e.key === 'remove').confirm
+
+  assert.match(confirm({}), /Fix the parser/)
+  assert.match(confirm({ localChanges: 1 }), /Fix the parser/)
+})
+
+test('the remove key acts only on the item that the list view shows', () => {
+  const list = { wide: true, view: 'list', open: { id: 'a' }, previewID: null, sheet: null, menu: null, typing: false }
+
+  assert.equal(removesOpenItem('Backspace', list), true)
+  assert.equal(removesOpenItem('Delete', list), true)
+  assert.equal(removesOpenItem('Enter', list), false)
+
+  const elsewhere = [
+    { wide: false },
+    { view: 'board' },
+    { open: null },
+    { previewID: 'b' },
+    { sheet: 'settings' },
+    { menu: { title: 'Add', entries: [] } },
+    { typing: true },
+  ]
+  for (const change of elsewhere) {
+    assert.equal(removesOpenItem('Backspace', { ...list, ...change }), false, JSON.stringify(change))
+  }
+})
+
+function withStorage(descriptor, work) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, ...descriptor })
+  try {
+    work()
+  } finally {
+    if (before) Object.defineProperty(globalThis, 'localStorage', before)
+    else delete globalThis.localStorage
+  }
+}
+
+test('stored values round-trip', () => {
+  const values = new Map()
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) }
+
+  withStorage({ value: storage }, () => {
+    assert.equal(readStored('k'), null)
+    writeStored('k', 'v')
+    assert.equal(readStored('k'), 'v')
+  })
+})
+
+test('a browser that throws on storage access reads as empty', () => {
+  const denied = () => {
+    throw new Error('SecurityError')
+  }
+
+  withStorage({ get: denied }, () => {
+    assert.equal(readStored('k'), null)
+    assert.doesNotThrow(() => writeStored('k', 'v'))
+  })
+})
+
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+test('a large paste goes out in chunks, one at a time and in order', async () => {
+  const sent = []
+  let inFlight = 0
+  const type = inputQueue(async (bytes) => {
+    inFlight += 1
+    assert.equal(inFlight, 1)
+    await settle()
+    inFlight -= 1
+    sent.push(bytes)
+  }, assert.fail)
+  const paste = Uint8Array.from({ length: INPUT_CHUNK * 3 + 5 }, (_, i) => i % 251)
+
+  type(paste)
+  type([1, 2])
+  while (sent.flat().length < paste.length + 2) await settle()
+
+  assert.ok(sent.every((bytes) => bytes.length <= INPUT_CHUNK))
+  assert.deepEqual(sent.flat(), [...paste, 1, 2])
+})
+
+test('a chunk fits the body limit of the Mac', () => {
+  assert.ok(Math.ceil(INPUT_CHUNK / 3) * 4 + 1024 < 256 * 1024)
+})
+
+test('a refused chunk drops the rest of the paste, and later typing still goes out', async () => {
+  const sent = []
+  const errors = []
+  let refuse = true
+  const type = inputQueue(async (bytes) => {
+    if (refuse) throw new Error('refused')
+    sent.push(bytes)
+  }, (message) => errors.push(message))
+
+  type(new Uint8Array(INPUT_CHUNK * 2))
+  await settle()
+  refuse = false
+  type([7])
+  await settle()
+
+  assert.deepEqual(errors, ['refused'])
+  assert.deepEqual(sent, [[7]])
+})
+
+test('the terminal font shrinks until the size of the Mac fits, down to a floor', () => {
+  const natural = { cols: 100, rows: 40 }
+
+  assert.equal(fittingFontSize({ cols: 100, rows: 40 }, natural, 12), 12)
+  assert.equal(fittingFontSize({ cols: 80, rows: 24 }, natural, 12), 12)
+  assert.equal(fittingFontSize({ cols: 150, rows: 40 }, natural, 12), 8)
+  assert.equal(fittingFontSize({ cols: 100, rows: 60 }, natural, 12), 8)
+  assert.equal(fittingFontSize({ cols: 500, rows: 40 }, natural, 12), 6)
 })
 
 test('the copied worktree path is quoted for a shell', () => {

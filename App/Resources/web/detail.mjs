@@ -177,12 +177,19 @@ export function itemActions(snapshot, item) {
     label: 'Remove from List',
     danger: true,
     confirm: losesWork
-      ? 'Remove this item? Its worktree holds uncommitted changes. They are deleted from the Mac and cannot be recovered.'
-      : 'Remove this item? Its worktree is deleted from the Mac.',
+      ? `Remove "${item.title}"? Its worktree holds uncommitted changes. They are deleted from the Mac and cannot be recovered.`
+      : `Remove "${item.title}"? Its worktree is deleted from the Mac.`,
     command: losesWork ? { type: 'removeItem', id, force: true } : { type: 'removeItem', id },
   })
 
   return actions
+}
+
+/// Delete and Backspace remove the open item only while the list view shows it, with
+/// nothing drawn over it.
+export function removesOpenItem(key, { wide, view, open, previewID, sheet, menu, typing }) {
+  if (key !== 'Delete' && key !== 'Backspace') return false
+  return Boolean(wide && view === 'list' && open && !previewID && !sheet && !menu && !typing)
 }
 
 /// The buttons of the Mac's rebase banner. `resolve` only switches to the agent tab.

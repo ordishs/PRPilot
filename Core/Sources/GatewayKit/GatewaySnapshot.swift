@@ -146,6 +146,8 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
     public var prepLog: [GatewayPrepEntry]
     public var board: GatewayBoardCard?
     public var autoLimits: Bool
+    /// Changes whenever a new agent process takes over the terminal. Zero without a session.
+    public var terminalGeneration: Int
 
     public init(
         pane: String = "github",
@@ -169,7 +171,8 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         questions: [GatewayQuestion] = [],
         prepLog: [GatewayPrepEntry] = [],
         board: GatewayBoardCard? = nil,
-        autoLimits: Bool = false
+        autoLimits: Bool = false,
+        terminalGeneration: Int = 0
     ) {
         self.pane = pane
         self.paneState = paneState
@@ -193,6 +196,7 @@ public struct GatewayDetail: Codable, Sendable, Hashable {
         self.prepLog = prepLog
         self.board = board
         self.autoLimits = autoLimits
+        self.terminalGeneration = terminalGeneration
     }
 
     public static let empty = GatewayDetail()
@@ -466,6 +470,8 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
     public var nextUp: [GatewayNextUp]
     public var autoLog: [GatewayLogEntry]
     public var coordinatorRunning: Bool
+    /// `GatewayDetail.terminalGeneration`, for the coordinator's terminal.
+    public var coordinatorGeneration: Int
     public var coordinatorError: String?
     public var repos: [GatewayRepo]
     public var recents: [GatewayRecent]
@@ -478,6 +484,7 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
         nextUp: [GatewayNextUp] = [],
         autoLog: [GatewayLogEntry] = [],
         coordinatorRunning: Bool = false,
+        coordinatorGeneration: Int = 0,
         coordinatorError: String? = nil,
         repos: [GatewayRepo] = [],
         recents: [GatewayRecent] = [],
@@ -489,6 +496,7 @@ public struct GatewayWorkspace: Codable, Sendable, Equatable {
         self.nextUp = nextUp
         self.autoLog = autoLog
         self.coordinatorRunning = coordinatorRunning
+        self.coordinatorGeneration = coordinatorGeneration
         self.coordinatorError = coordinatorError
         self.repos = repos
         self.recents = recents
