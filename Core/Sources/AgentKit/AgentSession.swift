@@ -8,20 +8,21 @@ import SwiftTerm
 public final class AgentSession {
     public private(set) var state: AgentSessionState = .starting
     public let spec: AgentLaunchSpec
-    public let terminalView: LocalProcessTerminalView
+    public let terminalView: AgentTerminalView
 
     private let delegateBridge: DelegateBridge
     @ObservationIgnored nonisolated(unsafe) private var shiftReturnMonitor: Any?
 
     public init(spec: AgentLaunchSpec) {
         self.spec = spec
-        let view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let view = AgentTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         self.terminalView = view
         let bridge = DelegateBridge()
         self.delegateBridge = bridge
         view.processDelegate = bridge
         bridge.onExit = { [weak self] code in
             Task { @MainActor [weak self] in
+                self?.terminalView.endOutput()
                 self?.state = .exited(code: code)
             }
         }
@@ -65,6 +66,7 @@ public final class AgentSession {
             }
         }
         state = .starting
+        terminalView.clearReplay()
         let shellCommand = makeShellCommand()
         terminalView.startProcess(
             executable: "/bin/zsh",
@@ -87,6 +89,33 @@ public final class AgentSession {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         terminalView.send(txt: trimmed + "\r")
+    }
+
+    /// Everything the program has written that is still held, then each new chunk. The
+    /// stream ends when the program does.
+    public func output() -> AsyncStream<Data> {
+        terminalView.output()
+    }
+
+    /// Raw keystrokes from a watcher, control sequences included.
+    public func send(input: Data) {
+        terminalView.send(data: Array(input)[...])
+    }
+
+    public var size: (columns: Int, rows: Int) {
+        let dimensions = terminalView.getTerminal().getDims()
+        return (dimensions.cols, dimensions.rows)
+    }
+
+    /// Only while no window shows the terminal. A window on the Mac decides the size from
+    /// its own frame, and a watcher must not fight it.
+    @discardableResult
+    public func resize(columns: Int, rows: Int) -> Bool {
+        guard terminalView.window == nil, (20...500).contains(columns), (5...200).contains(rows) else {
+            return false
+        }
+        terminalView.resize(cols: columns, rows: rows)
+        return true
     }
 
     public func applyAppearance(isDark: Bool) {
@@ -149,6 +178,7 @@ public final class AgentSession {
         guard pid > 0 else { return nil }
         let strays = ProcessTree.descendants(of: pid)
 
+        terminalView.endOutput()
         killpg(pid, SIGTERM)
         for stray in strays { kill(stray, SIGTERM) }
         terminalView.process.terminate()

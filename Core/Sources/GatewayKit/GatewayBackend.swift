@@ -1,3 +1,5 @@
+import Foundation
+
 /// What the gateway needs from the app, and nothing more.
 ///
 /// `AppCore` conforms `AppModel` to this. The dependency flows `AppCore -> GatewayKit`, so
@@ -12,4 +14,19 @@ public protocol GatewayBackend: AnyObject, Sendable {
     func transcript(for id: String, limit: Int) -> GatewayTranscript
     /// The GitHub description and discussion for one item. Async because it asks GitHub.
     func githubThread(for id: String) async -> GatewayThread
+    /// The live terminal of one item, or of the coordinator. Nil when no session runs.
+    func terminalOutput(for id: String) -> AsyncStream<Data>?
+    func terminalSize(for id: String) -> GatewayTerminalSize?
+    func terminalInput(_ data: Data, for id: String) -> Bool
+    func terminalResize(columns: Int, rows: Int, for id: String)
+}
+
+public struct GatewayTerminalSize: Codable, Sendable, Equatable {
+    public var columns: Int
+    public var rows: Int
+
+    public init(columns: Int, rows: Int) {
+        self.columns = columns
+        self.rows = rows
+    }
 }

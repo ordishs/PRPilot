@@ -380,6 +380,28 @@ extension AppModel: GatewayBackend {
         )
     }
 
+    private func terminalSession(_ id: String) -> AgentSession? {
+        id == "coordinator" ? coordinatorSession : claudeSessions[id]
+    }
+
+    public func terminalOutput(for id: String) -> AsyncStream<Data>? {
+        terminalSession(id)?.output()
+    }
+
+    public func terminalSize(for id: String) -> GatewayTerminalSize? {
+        terminalSession(id).map { GatewayTerminalSize(columns: $0.size.columns, rows: $0.size.rows) }
+    }
+
+    public func terminalInput(_ data: Data, for id: String) -> Bool {
+        guard let session = terminalSession(id) else { return false }
+        session.send(input: data)
+        return true
+    }
+
+    public func terminalResize(columns: Int, rows: Int, for id: String) {
+        terminalSession(id)?.resize(columns: columns, rows: rows)
+    }
+
     private func rejection(_ message: String) -> GatewayCommandResult {
         GatewayCommandResult(status: .rejected, message: message, snapshot: snapshot())
     }

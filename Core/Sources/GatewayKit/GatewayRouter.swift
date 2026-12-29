@@ -6,7 +6,7 @@ import NIOCore
 struct GatewayAuthMiddleware: RouterMiddleware {
     typealias Context = BasicRequestContext
 
-    static let streamPath = "/api/events"
+    static let streamPaths: Set<String> = ["/api/events", "/api/terminal/stream"]
 
     let verifier: any IdentityVerifier
 
@@ -20,12 +20,12 @@ struct GatewayAuthMiddleware: RouterMiddleware {
             lowered[field.name.canonicalName.lowercased()] = field.value
         }
 
-        // `EventSource` cannot set a request header, so the stream route — and only the
-        // stream route — accepts the token as a query parameter. A token in a query string
+        // `EventSource` cannot set a request header, so the stream routes — and only the
+        // stream routes — accept the token as a query parameter. A token in a query string
         // lands in logs and history, so it is tolerated where it cannot be avoided and
         // nowhere else.
         if lowered["authorization"] == nil,
-           request.uri.path == Self.streamPath,
+           Self.streamPaths.contains(request.uri.path),
            let token = request.uri.queryParameters["token"] {
             lowered["authorization"] = "Bearer \(token)"
         }
@@ -141,6 +141,73 @@ public enum GatewayRouter {
             return json(try encoder.encode(result))
         }
 
+        guarded.get("/terminal/stream") { request, _ -> Response in
+            try await requireControl(backend)
+            guard let id = request.uri.queryParameters["id"].map(String.init), !id.isEmpty else {
+                throw HTTPError(.badRequest, message: "missing id")
+            }
+            guard let output = await backend.terminalOutput(for: id),
+                  let initial = await backend.terminalSize(for: id)
+            else {
+                throw HTTPError(.notFound, message: "no live session")
+            }
+
+            let body = ResponseBody { writer in
+                func send(_ text: String) async throws {
+                    try await writer.write(ByteBuffer(string: text))
+                }
+                func sizeEvent(_ size: GatewayTerminalSize) -> String {
+                    "event: size\ndata: \(size.columns)x\(size.rows)\n\n"
+                }
+
+                var shown = initial
+                try await send(sizeEvent(shown))
+                for await chunk in output {
+                    if let size = await backend.terminalSize(for: id), size != shown {
+                        shown = size
+                        try await send(sizeEvent(size))
+                    }
+                    try await send("data: \(chunk.base64EncodedString())\n\n")
+                }
+                try await send("event: end\ndata: \n\n")
+                try await writer.finish(nil)
+            }
+
+            return Response(
+                status: .ok,
+                headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"],
+                body: body
+            )
+        }
+
+        guarded.post("/terminal/input") { request, _ -> Response in
+            try await requireControl(backend)
+            var request = request
+            let body = try await request.collectBody(upTo: 256 * 1024)
+
+            guard let input = try? decoder.decode(TerminalInput.self, from: Data(buffer: body)),
+                  let data = Data(base64Encoded: input.data)
+            else {
+                throw HTTPError(.badRequest, message: "expected id and base64 data")
+            }
+            guard await backend.terminalInput(data, for: input.id) else {
+                throw HTTPError(.notFound, message: "no live session")
+            }
+            return Response(status: .noContent)
+        }
+
+        guarded.post("/terminal/resize") { request, _ -> Response in
+            try await requireControl(backend)
+            var request = request
+            let body = try await request.collectBody(upTo: 1024)
+
+            guard let resize = try? decoder.decode(TerminalResize.self, from: Data(buffer: body)) else {
+                throw HTTPError(.badRequest, message: "expected id, columns and rows")
+            }
+            await backend.terminalResize(columns: resize.columns, rows: resize.rows, for: resize.id)
+            return Response(status: .noContent)
+        }
+
         let mcp = router.group("/mcp").add(middleware: GatewayAuthMiddleware(verifier: verifier))
 
         mcp.post { request, _ -> Response in
@@ -185,6 +252,25 @@ public enum GatewayRouter {
         }
 
         return router
+    }
+
+    private struct TerminalInput: Decodable {
+        var id: String
+        var data: String
+    }
+
+    private struct TerminalResize: Decodable {
+        var id: String
+        var columns: Int
+        var rows: Int
+    }
+
+    /// A terminal is a shell, so it sits behind the same switch as the git commands.
+    @MainActor
+    static func requireControl(_ backend: any GatewayBackend) throws {
+        guard backend.snapshot().access.allowControl else {
+            throw HTTPError(.forbidden, message: "remote control is off")
+        }
     }
 
     @MainActor
